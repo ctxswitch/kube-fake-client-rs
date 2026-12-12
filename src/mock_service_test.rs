@@ -3353,6 +3353,78 @@ mod tests {
         assert!(!params.force);
     }
 
+    /// kube-rs rejects non-apply force=true and omits force=false, so send raw PATCHes.
+    #[tokio::test]
+    async fn non_apply_patch_rejects_force_without_changing_the_object() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let deployments: kube::Api<Deployment> = kube::Api::namespaced(client.clone(), "default");
+        let created = deployments
+            .create(&PostParams::default(), &web_deployment())
+            .await
+            .unwrap();
+        let path = "/apis/apps/v1/namespaces/default/deployments/web";
+        let merge = json!({ "spec": { "replicas": 3 } });
+        let replace = json!([{ "op": "replace", "path": "/spec/replicas", "value": 3 }]);
+        let status = json!({ "status": { "replicas": 3 } });
+
+        for (suffix, patch_type, body) in [
+            ("", "merge", &merge),
+            ("", "json", &replace),
+            ("", "strategic-merge", &merge),
+            ("/status", "merge", &status),
+            ("/scale", "merge", &merge),
+        ] {
+            for force in [
+                "force=false",
+                "force=true",
+                "force",
+                "force=",
+                "f%6Frce=false",
+            ] {
+                let uri = format!("{path}{suffix}?fieldManager=mgr&{force}");
+                let req = http::Request::patch(&uri)
+                    .header(
+                        "Content-Type",
+                        format!("application/{patch_type}-patch+json"),
+                    )
+                    .body(serde_json::to_vec(body).unwrap())
+                    .unwrap();
+                match client.request_text(req).await {
+                    Err(kube::Error::Api(err)) => {
+                        assert_eq!(err.code, 422, "{patch_type} {uri}");
+                        assert_eq!(err.reason, "Invalid");
+                        assert!(err.message.contains(
+                            "force: Forbidden: may not be specified for non-apply patch"
+                        ));
+                    }
+                    other => panic!("expected 422 for {patch_type} {uri}, got {other:?}"),
+                }
+                assert_eq!(deployments.get("web").await.unwrap(), created);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_patch_accepts_explicit_force_values() {
+        let (client, pods, _) = client_with_pod_p().await;
+        for force in ["false", "true"] {
+            let req = http::Request::patch(format!(
+                "/api/v1/namespaces/default/pods/p?fieldManager=mgr&force={force}"
+            ))
+            .header("Content-Type", "application/apply-patch+yaml")
+            .body(
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": { "name": "p", "labels": { "app": force } }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            client.request_text(req).await.unwrap();
+            assert_eq!(labels_of(&pods.get("p").await.unwrap())["app"], force);
+        }
+    }
+
     /// SSA (apply patch) without `fieldManager` returns 422.
     #[tokio::test]
     async fn ssa_patch_without_field_manager_returns_422() {
