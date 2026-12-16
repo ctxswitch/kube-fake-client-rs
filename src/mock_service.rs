@@ -200,6 +200,23 @@ impl MockService {
             .map(|s| s.to_string())
     }
 
+    /// Check the query before `PatchParams` collapses an omitted `force` and `force=false`.
+    fn validate_patch_force(patch_type: PatchType, query: Option<&str>) -> Result<(), Error> {
+        if patch_type == PatchType::ApplyPatch {
+            return Ok(());
+        }
+
+        for pair in query.unwrap_or_default().split('&') {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            if urlencoding::decode(key).is_ok_and(|key| key == "force") {
+                return Err(Error::InvalidRequest(
+                    "force: Forbidden: may not be specified for non-apply patch".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Parse query parameters from URL and create `PatchParams`
     ///
     /// Extracts `fieldManager` and `force` from URL query string. All other
@@ -639,12 +656,15 @@ impl MockService {
         let namespace = Self::extract_namespace(parsed);
         let name = parsed.name.as_deref().ok_or("Name required for scale")?;
         let gvr = GVR::new(&gvk.group, &gvk.version, &parsed.resource);
+        let patch_type = Self::determine_patch_type(content_type);
+        if method == "PATCH" {
+            handle_error!(Self::validate_patch_force(patch_type, query));
+        }
         let input: Value = if method == "GET" {
             Value::Null
         } else {
             serde_json::from_slice(body)?
         };
-        let patch_type = Self::determine_patch_type(content_type);
 
         if let Some(ref interceptors) = self.client.interceptors {
             let intercepted = match method {
@@ -966,8 +986,9 @@ impl MockService {
         let namespace = Self::extract_namespace(&parsed);
         let name = parsed.name.ok_or("Name required for PATCH")?;
 
-        let patch: Value = serde_json::from_slice(&body)?;
         let patch_type = Self::determine_patch_type(content_type);
+        handle_error!(Self::validate_patch_force(patch_type, query));
+        let patch: Value = serde_json::from_slice(&body)?;
         let params = Self::parse_patch_params(query);
 
         // Server-side apply requires a non-empty fieldManager
