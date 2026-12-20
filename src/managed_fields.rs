@@ -1,4 +1,5 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
+use k8s_openapi::jiff::Timestamp;
 use serde_json::{Map, Value};
 
 use crate::error::Error;
@@ -71,9 +72,7 @@ pub(crate) fn apply_field_ownership(
         }
     }
 
-    let now = jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
+    let now = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
 
     let mut new_entry = serde_json::json!({
         "manager": field_manager,

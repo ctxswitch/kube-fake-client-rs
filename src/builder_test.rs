@@ -28,7 +28,7 @@ mod tests {
         let mut ns = Namespace::default();
         ns.metadata.name = Some("team-a".to_string());
         ns.metadata.finalizers = Some(vec!["example.com/ns".to_string()]);
-        ns.metadata.deletion_timestamp = Some(Time(jiff::Timestamp::now()));
+        ns.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
         ns.status = Some(NamespaceStatus {
             phase: Some("Terminating".to_string()),
             ..Default::default()
