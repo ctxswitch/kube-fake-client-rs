@@ -8,6 +8,7 @@ use crate::utils::{
 };
 use crate::{Error, Result};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -170,7 +171,7 @@ fn apply_orphan_finalizer(meta: &mut ObjectMeta, present: bool) -> bool {
 /// an earlier one is set, and sets `deletionGracePeriodSeconds` to 0. Returns
 /// whether any field changed.
 fn apply_deleting_fields(meta: &mut ObjectMeta) -> bool {
-    let now = jiff::Timestamp::now();
+    let now = Timestamp::now();
     let mut changed = false;
 
     if meta.deletion_timestamp.is_none() && meta.generation.is_some_and(|g| g > 0) {
@@ -973,7 +974,7 @@ impl ObjectTracker {
         if !is_terminating {
             let (_, marked) = state
                 .mutate_object(&gvr, "", name, |stored| {
-                    stored.metadata.deletion_timestamp = Some(Time(jiff::Timestamp::now()));
+                    stored.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
                     stored.data["status"]["phase"] = Value::from("Terminating");
                     Ok(true)
                 })?
