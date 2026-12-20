@@ -3,7 +3,7 @@
 use crate::client::FakeClient;
 use crate::mock_service::PatchType;
 use crate::Result;
-use kube::api::{ListParams, PatchParams, PostParams};
+use kube::api::{ListParams, PatchParams, PostParams, WatchParams};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -160,12 +160,23 @@ pub struct DeleteCollectionContext<'a> {
 pub type DeleteCollectionInterceptor =
     Arc<dyn Fn(DeleteCollectionContext) -> Result<Option<Vec<Value>>> + Send + Sync>;
 
+/// Context passed to Watch interceptors
 pub struct WatchContext<'a> {
     pub client: &'a FakeClient,
     pub namespace: Option<&'a str>,
-    pub params: &'a ListParams,
+    pub params: &'a WatchParams,
+    pub resource_version: Option<&'a str>,
 }
 
+/// Interceptor for Watch operations.
+///
+/// - Return `Err(e)` to fail the watch request before streaming begins.
+/// - Return `Ok(Some(events))` to stream those JSON values as watch events and
+///   close the stream. Values with `"type"` and `"object"` fields are emitted
+///   verbatim as `WatchEvent` envelopes (allowing `ADDED`, `MODIFIED`,
+///   `DELETED`, `BOOKMARK`, or `ERROR`); bare resource objects are wrapped as
+///   `ADDED`.
+/// - Return `Ok(None)` to proceed with the default live watch stream.
 pub type WatchInterceptor = Arc<dyn Fn(WatchContext) -> Result<Option<Vec<Value>>> + Send + Sync>;
 
 pub struct GetStatusContext<'a> {

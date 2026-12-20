@@ -400,7 +400,7 @@ mod tests {
         let client = ClientBuilder::new().build().await.unwrap();
         let pods: Api<Pod> = Api::namespaced(client, "default");
 
-        let wp = WatchParams::default().timeout(5);
+        let wp = WatchParams::default().disable_bookmarks().timeout(5);
         let mut stream = Box::pin(pods.watch(&wp, "1").await.unwrap());
 
         // Advance 2s and emit a live event; stream must still be open
@@ -416,6 +416,41 @@ mod tests {
 
         // Advance past the 5s timeout -> stream closes cleanly with None
         tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(stream.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_watch_timeout_emits_bookmark_when_enabled() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        // WatchParams::default() has bookmarks enabled
+        let wp = WatchParams::default().timeout(5);
+        let mut stream = Box::pin(pods.watch(&wp, "1").await.unwrap());
+
+        let created = pods
+            .create(&PostParams::default(), &pod_with_labels("p1", &[]))
+            .await
+            .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("p1")),
+            other => panic!("expected Added(p1), got {other:?}"),
+        }
+
+        // Advance past timeout -> emits final Bookmark carrying current RV, then closes
+        tokio::time::advance(Duration::from_secs(6)).await;
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Bookmark(bm) => {
+                assert_eq!(bm.types.api_version, "v1");
+                assert_eq!(bm.types.kind, "Pod");
+                assert_eq!(
+                    Some(bm.metadata.resource_version),
+                    created.metadata.resource_version
+                );
+                assert!(bm.metadata.annotations.is_empty());
+            }
+            other => panic!("expected Bookmark, got {other:?}"),
+        }
         assert!(stream.try_next().await.unwrap().is_none());
     }
 
@@ -794,5 +829,388 @@ mod tests {
             WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("after")),
             other => panic!("expected Added(after), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_watch_send_initial_events_emits_bookmark_then_live() {
+        let client = ClientBuilder::new()
+            .with_object(pod_with_labels("seeded-1", &[("app", "web")]))
+            .with_object(pod_with_labels("ignored", &[("app", "db")]))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        let wp = WatchParams::streaming_lists().labels("app=web");
+        let mut stream = Box::pin(pods.watch(&wp, "").await.unwrap());
+
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("seeded-1")),
+            other => panic!("expected Added(seeded-1), got {other:?}"),
+        }
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Bookmark(bm) => {
+                assert_eq!(bm.types.api_version, "v1");
+                assert_eq!(bm.types.kind, "Pod");
+                assert_eq!(
+                    bm.metadata
+                        .annotations
+                        .get("k8s.io/initial-events-end")
+                        .map(String::as_str),
+                    Some("true")
+                );
+            }
+            other => panic!("expected initial-events-end Bookmark, got {other:?}"),
+        }
+
+        // Live event after initial-events-end bookmark
+        pods.create(
+            &PostParams::default(),
+            &pod_with_labels("live-web", &[("app", "web")]),
+        )
+        .await
+        .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("live-web")),
+            other => panic!("expected Added(live-web), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_watch_send_initial_events_and_resource_version_match_validation() {
+        let client = ClientBuilder::new().build().await.unwrap();
+
+        for (query, expected_substr) in [
+            (
+                "watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan",
+                "allowWatchBookmarks",
+            ),
+            (
+                "watch=true&sendInitialEvents=true&allowWatchBookmarks=true",
+                "NotOlderThan",
+            ),
+            (
+                "watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=Exact",
+                "NotOlderThan",
+            ),
+            (
+                "watch=true&resourceVersionMatch=NotOlderThan",
+                "sendInitialEvents",
+            ),
+        ] {
+            let req = http::Request::get(format!("/api/v1/namespaces/default/pods?{query}"))
+                .body(Vec::new())
+                .unwrap();
+            let err = client.request_text(req).await.unwrap_err();
+            match err {
+                kube::Error::Api(status) => {
+                    assert_eq!(status.code, 400, "query: {query}");
+                    assert_eq!(status.reason, "BadRequest", "query: {query}");
+                    assert!(
+                        status.message.contains(expected_substr),
+                        "query: {query}, msg: {}",
+                        status.message
+                    );
+                }
+                other => panic!("expected Api 400 for {query}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_watch_timeout_bookmark_uses_cursor_not_unseen_rv_and_never_regresses() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        // 1. Write racing with timeout: bookmark must NOT skip the undelivered event
+        let mut stream = Box::pin(
+            pods.watch(&WatchParams::default().timeout(5), "1")
+                .await
+                .unwrap(),
+        );
+        // Poll once so the stream enters `select(deadline, wait)` at cursor=1
+        tokio::select! {
+            _ = stream.try_next() => panic!("stream should be waiting"),
+            _ = tokio::task::yield_now() => {}
+        }
+        // Advance past timeout AND create a pod before polling again
+        tokio::time::advance(Duration::from_secs(6)).await;
+        pods.create(&PostParams::default(), &pod_with_labels("racing", &[]))
+            .await
+            .unwrap(); // RV 2
+
+        let resume_rv = match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Bookmark(bm) => bm.metadata.resource_version,
+            other => panic!("expected Bookmark, got {other:?}"),
+        };
+        assert_eq!(resume_rv, "1");
+        assert!(stream.try_next().await.unwrap().is_none());
+
+        // Reconnecting from the bookmark RV delivers the racing pod with zero event loss
+        let mut resumed = Box::pin(
+            pods.watch(&WatchParams::default(), &resume_rv)
+                .await
+                .unwrap(),
+        );
+        match resumed.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("racing")),
+            other => panic!("expected Added(racing) after reconnect, got {other:?}"),
+        }
+
+        // 2. Future RV timeout bookmark keeps cursor (100) and never regresses to current RV (2)
+        let mut future_stream = Box::pin(
+            pods.watch(&WatchParams::default().timeout(5), "100")
+                .await
+                .unwrap(),
+        );
+        tokio::time::advance(Duration::from_secs(6)).await;
+        match future_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Bookmark(bm) => assert_eq!(bm.metadata.resource_version, "100"),
+            other => panic!("expected Bookmark(100), got {other:?}"),
+        }
+        assert!(future_stream.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_watch_interceptor_error_override_and_passthrough() {
+        use crate::interceptor;
+        use std::sync::{Arc, Mutex};
+
+        // 1. Error injection before streaming
+        let err_client = ClientBuilder::new()
+            .with_interceptor_funcs(interceptor::Funcs::new().watch(|ctx| {
+                assert_eq!(ctx.namespace, Some("default"));
+                assert_eq!(ctx.params.label_selector.as_deref(), Some("app=web"));
+                assert_eq!(ctx.resource_version, Some("1"));
+                assert!(ctx.params.bookmarks);
+                Err(crate::Error::Internal("injected watch error".into()))
+            }))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(err_client, "default");
+        let wp = WatchParams::default().labels("app=web");
+        let err = match pods.watch(&wp, "1").await {
+            Ok(_) => panic!("expected intercepted error"),
+            Err(e) => e,
+        };
+        match err {
+            kube::Error::Api(status) => {
+                assert_eq!(status.code, 500);
+                assert!(status.message.contains("injected watch error"));
+            }
+            other => panic!("expected Api 500, got {other:?}"),
+        }
+
+        // 2. Canned override (bare object, bare object with `type`+`object`+`kind` fields,
+        //    and explicit ERROR envelope for 410 Gone)
+        let canned_client = ClientBuilder::new()
+            .with_interceptor_funcs(interceptor::Funcs::new().watch(|_ctx| {
+                Ok(Some(vec![
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {"name": "canned-pod", "namespace": "default"}
+                    }),
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "type": "ADDED",
+                        "object": "not-an-envelope",
+                        "metadata": {"name": "tricky-pod", "namespace": "default"}
+                    }),
+                    json!({
+                        "type": "ERROR",
+                        "object": {
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "message": "too old resource version: 1 (42)",
+                            "reason": "Expired",
+                            "code": 410
+                        }
+                    }),
+                ]))
+            }))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(canned_client, "default");
+        let mut stream = Box::pin(pods.watch(&WatchParams::default(), "1").await.unwrap());
+
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("canned-pod")),
+            other => panic!("expected Added(canned-pod), got {other:?}"),
+        }
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("tricky-pod")),
+            other => panic!("expected Added(tricky-pod), got {other:?}"),
+        }
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Error(status) => {
+                assert_eq!(status.code, 410);
+                assert_eq!(status.reason, "Expired");
+            }
+            other => panic!("expected Error(410), got {other:?}"),
+        }
+        assert!(stream.try_next().await.unwrap().is_none());
+
+        // 3. Passthrough (Ok(None)) tracks calls and runs real watch
+        let count = Arc::new(Mutex::new(0usize));
+        let count_ref = Arc::clone(&count);
+        let pass_client = ClientBuilder::new()
+            .with_interceptor_funcs(interceptor::Funcs::new().watch(move |_ctx| {
+                *count_ref.lock().unwrap() += 1;
+                Ok(None)
+            }))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(pass_client, "default");
+        let mut stream = Box::pin(pods.watch(&WatchParams::default(), "1").await.unwrap());
+        assert_eq!(*count.lock().unwrap(), 1);
+
+        pods.create(&PostParams::default(), &pod_with_labels("real-pod", &[]))
+            .await
+            .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("real-pod")),
+            other => panic!("expected Added(real-pod), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_kube_runtime_watcher_default_list_watch() {
+        use kube::runtime::watcher::{self, Event};
+
+        let client = ClientBuilder::new()
+            .with_object(pod_with_labels("initial", &[]))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        let mut stream = Box::pin(watcher::watcher(pods.clone(), watcher::Config::default()));
+
+        assert!(matches!(
+            stream.try_next().await.unwrap().unwrap(),
+            Event::Init
+        ));
+        match stream.try_next().await.unwrap().unwrap() {
+            Event::InitApply(p) => assert_eq!(p.metadata.name.as_deref(), Some("initial")),
+            other => panic!("expected InitApply(initial), got {other:?}"),
+        }
+        assert!(matches!(
+            stream.try_next().await.unwrap().unwrap(),
+            Event::InitDone
+        ));
+
+        pods.create(&PostParams::default(), &pod_with_labels("created", &[]))
+            .await
+            .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            Event::Apply(p) => assert_eq!(p.metadata.name.as_deref(), Some("created")),
+            other => panic!("expected Apply(created), got {other:?}"),
+        }
+
+        pods.delete("created", &DeleteParams::default())
+            .await
+            .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            Event::Delete(p) => assert_eq!(p.metadata.name.as_deref(), Some("created")),
+            other => panic!("expected Delete(created), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_kube_runtime_watcher_streaming_lists() {
+        use kube::runtime::watcher::{self, Event};
+
+        let client = ClientBuilder::new()
+            .with_object(pod_with_labels("seeded", &[]))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        let cfg = watcher::Config::default().streaming_lists();
+        let mut stream = Box::pin(watcher::watcher(pods.clone(), cfg));
+
+        assert!(matches!(
+            stream.try_next().await.unwrap().unwrap(),
+            Event::Init
+        ));
+        match stream.try_next().await.unwrap().unwrap() {
+            Event::InitApply(p) => assert_eq!(p.metadata.name.as_deref(), Some("seeded")),
+            other => panic!("expected InitApply(seeded), got {other:?}"),
+        }
+        assert!(matches!(
+            stream.try_next().await.unwrap().unwrap(),
+            Event::InitDone
+        ));
+
+        pods.create(&PostParams::default(), &pod_with_labels("after-init", &[]))
+            .await
+            .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            Event::Apply(p) => assert_eq!(p.metadata.name.as_deref(), Some("after-init")),
+            other => panic!("expected Apply(after-init), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_kube_runtime_await_condition() {
+        use crate::interceptor;
+        use kube::runtime::wait::await_condition;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        // Signal when the watch request actually starts so the status patch
+        // deterministically exercises the live watch stream rather than initial list.
+        let watch_started = Arc::new(Notify::new());
+        let watch_started_hook = Arc::clone(&watch_started);
+
+        let client = ClientBuilder::new()
+            .with_interceptor_funcs(interceptor::Funcs::new().watch(move |_ctx| {
+                watch_started_hook.notify_one();
+                Ok(None)
+            }))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        pods.create(&PostParams::default(), &pod_with_labels("worker", &[]))
+            .await
+            .unwrap();
+
+        let pods_bg = pods.clone();
+        let updater = tokio::spawn(async move {
+            watch_started.notified().await;
+            pods_bg
+                .patch_status(
+                    "worker",
+                    &PatchParams::default(),
+                    &Patch::Merge(json!({"status": {"phase": "Running"}})),
+                )
+                .await
+                .unwrap();
+        });
+
+        let ready = await_condition(pods, "worker", |pod: Option<&Pod>| {
+            pod.and_then(|p| p.status.as_ref())
+                .and_then(|s| s.phase.as_deref())
+                == Some("Running")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        updater.await.unwrap();
+        assert_eq!(ready.metadata.name.as_deref(), Some("worker"));
+        assert_eq!(
+            ready.status.as_ref().and_then(|s| s.phase.as_deref()),
+            Some("Running")
+        );
     }
 }
