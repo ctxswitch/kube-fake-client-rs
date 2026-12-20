@@ -4,7 +4,8 @@ use crate::error::Error;
 use crate::mock_service::{BoxError, MockService, ResponseBody};
 use crate::tracker::{ObjectTracker, WatchEventType, WatchLogEntry, GVR};
 use bytes::Bytes;
-use futures::stream;
+use futures::future::{select, Either};
+use futures::{pin_mut, stream};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::Value;
@@ -182,12 +183,11 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
 
             let cursor = state.cursor;
             if let Some(deadline) = state.deadline.as_mut() {
-                tokio::select! {
-                    biased;
-                    _ = deadline.as_mut() => {
-                        return None;
-                    }
-                    res = state.rev_rx.wait_for(|&rv| rv > cursor) => {
+                let wait = state.rev_rx.wait_for(|&rv| rv > cursor);
+                pin_mut!(wait);
+                match select(deadline.as_mut(), wait).await {
+                    Either::Left(_) => return None,
+                    Either::Right((res, _)) => {
                         if res.is_err() {
                             return None;
                         }
