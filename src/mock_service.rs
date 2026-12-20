@@ -434,6 +434,14 @@ impl MockService {
                     .and_then(|m| m.get("managedFields"))
                     .cloned();
 
+                // Keep the stored object before the merge so the apply can see
+                // which fields it changes.
+                let live = if patch_type == PatchType::ApplyPatch {
+                    existing.clone()
+                } else {
+                    Value::Null
+                };
+
                 Self::apply_patch(&mut existing, patch, patch_type).map_err(|e| {
                     match e.downcast::<json_patch::PatchError>() {
                         Ok(pe) => Error::PatchError(*pe),
@@ -460,6 +468,7 @@ impl MockService {
                     let field_manager = params.field_manager.as_deref().unwrap_or("");
                     apply_field_ownership(
                         &mut existing,
+                        &live,
                         patch,
                         field_manager,
                         params.force,
@@ -500,6 +509,7 @@ impl MockService {
                 let field_manager = params.field_manager.as_deref().unwrap_or("");
                 apply_field_ownership(
                     &mut obj,
+                    &Value::Null,
                     patch,
                     field_manager,
                     params.force,

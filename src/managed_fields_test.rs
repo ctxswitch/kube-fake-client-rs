@@ -24,7 +24,7 @@ mod tests {
         let mut obj = base_object();
         let patch = json!({ "data": { "key1": "value1" } });
 
-        apply_field_ownership(&mut obj, &patch, "manager-a", false, "v1", "")
+        apply_field_ownership(&mut obj, &Value::Null, &patch, "manager-a", false, "v1", "")
             .expect("first apply should succeed");
 
         let entries = obj["metadata"]["managedFields"]
@@ -40,10 +40,26 @@ mod tests {
         let patch1 = json!({ "data": { "key1": "v1" } });
         let patch2 = json!({ "data": { "key1": "v2", "key2": "v2" } });
 
-        apply_field_ownership(&mut obj, &patch1, "manager-a", false, "v1", "")
-            .expect("first apply");
-        apply_field_ownership(&mut obj, &patch2, "manager-a", false, "v1", "")
-            .expect("re-apply same manager");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch1,
+            "manager-a",
+            false,
+            "v1",
+            "",
+        )
+        .expect("first apply");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch2,
+            "manager-a",
+            false,
+            "v1",
+            "",
+        )
+        .expect("re-apply same manager");
 
         let entries = obj["metadata"]["managedFields"]
             .as_array()
@@ -63,9 +79,26 @@ mod tests {
         let patch_a = json!({ "data": { "key1": "v1" } });
         let patch_b = json!({ "data": { "key2": "v2" } });
 
-        apply_field_ownership(&mut obj, &patch_a, "manager-a", false, "v1", "").expect("apply a");
-        apply_field_ownership(&mut obj, &patch_b, "manager-b", false, "v1", "")
-            .expect("apply b should not conflict");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_a,
+            "manager-a",
+            false,
+            "v1",
+            "",
+        )
+        .expect("apply a");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_b,
+            "manager-b",
+            false,
+            "v1",
+            "",
+        )
+        .expect("apply b should not conflict");
 
         let entries = obj["metadata"]["managedFields"]
             .as_array()
@@ -79,8 +112,25 @@ mod tests {
         let patch_a = json!({ "data": { "key1": "v1" } });
         let patch_b = json!({ "data": { "key1": "v2" } });
 
-        apply_field_ownership(&mut obj, &patch_a, "manager-a", false, "v1", "").expect("apply a");
-        let result = apply_field_ownership(&mut obj, &patch_b, "manager-b", false, "v1", "");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_a,
+            "manager-a",
+            false,
+            "v1",
+            "",
+        )
+        .expect("apply a");
+        let result = apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_b,
+            "manager-b",
+            false,
+            "v1",
+            "",
+        );
 
         match result {
             Err(Error::Conflict(msg)) => {
@@ -99,9 +149,26 @@ mod tests {
         let patch_a = json!({ "data": { "key1": "v1", "key2": "v2" } });
         let patch_b = json!({ "data": { "key1": "override" } });
 
-        apply_field_ownership(&mut obj, &patch_a, "manager-a", false, "v1", "").expect("apply a");
-        apply_field_ownership(&mut obj, &patch_b, "manager-b", true, "v1", "")
-            .expect("force apply b");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_a,
+            "manager-a",
+            false,
+            "v1",
+            "",
+        )
+        .expect("apply a");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_b,
+            "manager-b",
+            true,
+            "v1",
+            "",
+        )
+        .expect("force apply b");
 
         let entries = obj["metadata"]["managedFields"]
             .as_array()
@@ -130,9 +197,26 @@ mod tests {
         let patch_a = json!({ "data": { "key1": "v1" } });
         let patch_b = json!({ "data": { "key1": "override" } });
 
-        apply_field_ownership(&mut obj, &patch_a, "manager-a", false, "v1", "").expect("apply a");
-        apply_field_ownership(&mut obj, &patch_b, "manager-b", true, "v1", "")
-            .expect("force apply b");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_a,
+            "manager-a",
+            false,
+            "v1",
+            "",
+        )
+        .expect("apply a");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_b,
+            "manager-b",
+            true,
+            "v1",
+            "",
+        )
+        .expect("force apply b");
 
         let entries = obj["metadata"]["managedFields"]
             .as_array()
@@ -142,15 +226,70 @@ mod tests {
     }
 
     #[test]
+    fn changed_field_conflicts_with_other_subresource_entry() {
+        let mut obj = base_object();
+        let patch_status = json!({ "data": { "key1": "v1" } });
+
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_status,
+            "manager-a",
+            false,
+            "v1",
+            "status",
+        )
+        .expect("apply status");
+
+        let live = obj.clone();
+        let patch_main = json!({ "data": { "key1": "v2" } });
+        let result = apply_field_ownership(
+            &mut obj,
+            &live,
+            &patch_main,
+            "manager-b",
+            false,
+            "v1",
+            "",
+        );
+
+        match result {
+            Err(Error::Conflict(msg)) => {
+                assert!(
+                    msg.contains("manager-a"),
+                    "conflict should name manager-a: {msg}"
+                );
+            }
+            other => panic!("expected conflict with status entry, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn subresource_separation_no_conflict() {
         let mut obj = base_object();
         let patch_main = json!({ "data": { "key1": "v1" } });
         let patch_status = json!({ "data": { "key1": "v1" } });
 
-        apply_field_ownership(&mut obj, &patch_main, "manager-a", false, "v1", "")
-            .expect("apply main");
-        apply_field_ownership(&mut obj, &patch_status, "manager-a", false, "v1", "status")
-            .expect("apply status should not conflict with main by same manager");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_main,
+            "manager-a",
+            false,
+            "v1",
+            "",
+        )
+        .expect("apply main");
+        apply_field_ownership(
+            &mut obj,
+            &Value::Null,
+            &patch_status,
+            "manager-a",
+            false,
+            "v1",
+            "status",
+        )
+        .expect("apply status should not conflict with main by same manager");
 
         let entries = obj["metadata"]["managedFields"]
             .as_array()
@@ -175,7 +314,8 @@ mod tests {
         let mut obj = base_object();
         let patch = json!({ "data": { "key1": "v1" } });
 
-        apply_field_ownership(&mut obj, &patch, "test-mgr", false, "v1", "").expect("apply");
+        apply_field_ownership(&mut obj, &Value::Null, &patch, "test-mgr", false, "v1", "")
+            .expect("apply");
 
         let entry = &obj["metadata"]["managedFields"][0];
         assert_eq!(entry["manager"], "test-mgr");

@@ -3101,6 +3101,52 @@ mod tests {
         assert_eq!(fetched.metadata.name.as_deref(), Some("ssa-pod"));
     }
 
+    /// Applying a value equal to the one another manager owns must not conflict.
+    #[tokio::test]
+    async fn ssa_same_value_as_other_manager_does_not_conflict() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let cms: kube::Api<ConfigMap> = kube::Api::namespaced(client, "default");
+
+        let mut cm = ConfigMap::default();
+        cm.metadata.name = Some("ssa-same-value".to_string());
+        cms.create(&PostParams::default(), &cm).await.unwrap();
+
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "ssa-same-value" },
+            "data": { "x": "1" }
+        });
+
+        cms.patch(
+            "ssa-same-value",
+            &PatchParams::apply("a"),
+            &Patch::Apply(&body),
+        )
+        .await
+        .expect("apply a");
+        cms.patch(
+            "ssa-same-value",
+            &PatchParams::apply("b"),
+            &Patch::Apply(&body),
+        )
+        .await
+        .expect("apply b with an unchanged value should not conflict");
+
+        let fetched = cms.get("ssa-same-value").await.unwrap();
+        let managers: Vec<String> = fetched
+            .metadata
+            .managed_fields
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| e.manager)
+            .collect();
+        assert!(
+            managers.contains(&"a".to_string()) && managers.contains(&"b".to_string()),
+            "both managers should own data.x: {managers:?}"
+        );
+    }
+
     /// SSA patch updates an existing resource (normal patch behavior preserved).
     #[tokio::test]
     async fn ssa_patch_updates_existing_resource() {
