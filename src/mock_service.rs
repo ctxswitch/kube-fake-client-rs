@@ -826,9 +826,36 @@ impl MockService {
                 Err(msg) => return Self::bad_request_response(&msg),
             };
 
+            if let Some(ref interceptors) = self.client.interceptors {
+                if let Some(ref watch_interceptor) = interceptors.watch {
+                    let wp = watch_query.to_watch_params();
+                    let rv_str = watch_query.resource_version.map(|v| v.to_string());
+                    let ctx = interceptor::WatchContext {
+                        client: &self.client,
+                        namespace: parsed.namespace.as_deref(),
+                        params: &wp,
+                        resource_version: rv_str.as_deref(),
+                    };
+                    match watch_interceptor(ctx) {
+                        Ok(Some(events)) => {
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", CONTENT_TYPE_JSON)
+                                .body(watch::build_static_watch_body(events))
+                                .expect("Failed to build response"));
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Self::error_to_response(e),
+                    }
+                }
+            }
+
+            let api_version = Self::build_api_version(&parsed.group, &parsed.version);
             let body = handle_error!(watch::build_watch_body(WatchStreamConfig {
                 tracker: self.client.tracker().clone(),
                 gvr,
+                api_version,
+                kind,
                 namespace: parsed.namespace,
                 query: watch_query,
             }));

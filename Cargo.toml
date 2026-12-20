@@ -78,4 +78,5 @@ jsonschema = "0.66"
 validation = []  # Enable OpenAPI schema validation with automatic lazy loading
 
 [dev-dependencies]
+kube = { version = "5.0", features = ["runtime"] }
 tokio = { version = "1.49", features = ["full", "test-util"] }

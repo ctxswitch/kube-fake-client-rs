@@ -9,6 +9,7 @@ use futures::future::{select, Either};
 use futures::{pin_mut, stream};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
+use kube::api::WatchParams;
 use kube::core::Selector;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -16,15 +17,21 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Annotation marking the end of synthetic initial events for WatchList
+/// (`sendInitialEvents=true`).
+const INITIAL_EVENTS_END_ANNOTATION: &str = "k8s.io/initial-events-end";
+
 /// Parsed query parameters for a Watch request (`GET /.../{resource}?watch=true`).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct WatchQuery {
     pub resource_version: Option<u64>,
-    #[allow(dead_code)] // Used by WatchInterceptor context in Phase 2
     pub label_selector: Option<String>,
     pub parsed_label_selector: Option<Selector>,
     pub field_selector: Option<String>,
     pub timeout_seconds: Option<u64>,
+    pub allow_watch_bookmarks: bool,
+    pub send_initial_events: bool,
+    pub resource_version_match: Option<String>,
 }
 
 /// Returns `true` when the URL query string requests a Kubernetes Watch stream.
@@ -41,7 +48,7 @@ pub(crate) fn is_watch_request(query: Option<&str>) -> bool {
 
 impl WatchQuery {
     /// Parse watch query parameters, returning a user-facing validation message
-    /// for malformed numeric parameters (HTTP 400).
+    /// for malformed parameters (HTTP 400).
     pub(crate) fn parse(query: Option<&str>) -> std::result::Result<Self, String> {
         let mut parsed = Self::default();
         let Some(query_str) = query else {
@@ -77,18 +84,67 @@ impl WatchQuery {
                         })?;
                         parsed.timeout_seconds = Some(secs);
                     }
+                    "allowWatchBookmarks" => {
+                        parsed.allow_watch_bookmarks = decoded == "true" || decoded == "1";
+                    }
+                    "sendInitialEvents" => {
+                        parsed.send_initial_events = decoded == "true" || decoded == "1";
+                    }
+                    "resourceVersionMatch" if !decoded.is_empty() => {
+                        parsed.resource_version_match = Some(decoded);
+                    }
+                    _ => {}
+                }
+            } else {
+                match pair {
+                    "allowWatchBookmarks" => parsed.allow_watch_bookmarks = true,
+                    "sendInitialEvents" => parsed.send_initial_events = true,
                     _ => {}
                 }
             }
         }
 
+        if parsed.send_initial_events {
+            if !parsed.allow_watch_bookmarks {
+                return Err(
+                    "sendInitialEvents is forbidden for watch unless the allowWatchBookmarks option is also set"
+                        .to_string(),
+                );
+            }
+            if parsed.resource_version_match.as_deref() != Some("NotOlderThan") {
+                return Err(
+                    "resourceVersionMatch must be \"NotOlderThan\" when sendInitialEvents is set"
+                        .to_string(),
+                );
+            }
+        } else if parsed.resource_version_match.is_some() {
+            return Err(
+                "resourceVersionMatch is forbidden for watch unless sendInitialEvents is set"
+                    .to_string(),
+            );
+        }
+
         Ok(parsed)
+    }
+
+    pub(crate) fn to_watch_params(&self) -> WatchParams {
+        WatchParams {
+            label_selector: self.label_selector.clone(),
+            field_selector: self.field_selector.clone(),
+            timeout: self
+                .timeout_seconds
+                .map(|s| u32::try_from(s).unwrap_or(u32::MAX)),
+            bookmarks: self.allow_watch_bookmarks,
+            send_initial_events: self.send_initial_events,
+        }
     }
 }
 
 pub(crate) struct WatchStreamConfig {
     pub tracker: Arc<ObjectTracker>,
     pub gvr: GVR,
+    pub api_version: String,
+    pub kind: String,
     pub namespace: Option<String>,
     pub query: WatchQuery,
 }
@@ -96,13 +152,17 @@ pub(crate) struct WatchStreamConfig {
 struct WatchStreamState {
     tracker: Arc<ObjectTracker>,
     gvr: GVR,
+    api_version: String,
+    kind: String,
     namespace: Option<String>,
     label_selector: Option<Selector>,
     field_selector: Option<String>,
+    allow_watch_bookmarks: bool,
     cursor: u64,
     pending: VecDeque<Bytes>,
     rev_rx: tokio::sync::watch::Receiver<u64>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    done: bool,
 }
 
 /// Build a streaming watch HTTP response body.
@@ -112,36 +172,58 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
     let rev_rx = config.tracker.subscribe_revisions();
     let mut pending = VecDeque::new();
 
-    let cursor = match config.query.resource_version {
-        None | Some(0) => {
-            let (objects, snapshot_rv) = config
-                .tracker
-                .list_with_version(&config.gvr, config.namespace.as_deref())?;
-            for obj in objects {
-                if matches_selectors(
-                    &obj,
-                    config.query.parsed_label_selector.as_ref(),
-                    config.query.field_selector.as_deref(),
-                ) {
-                    pending.push_back(encode_event("ADDED", &obj));
-                }
+    let cursor = if config.query.send_initial_events {
+        let (objects, snapshot_rv) = config
+            .tracker
+            .list_with_version(&config.gvr, config.namespace.as_deref())?;
+        for obj in objects {
+            if matches_selectors(
+                &obj,
+                config.query.parsed_label_selector.as_ref(),
+                config.query.field_selector.as_deref(),
+            ) {
+                pending.push_back(encode_event("ADDED", &obj));
             }
-            snapshot_rv
         }
-        Some(rv) => {
-            let (entries, latest_rv) = config.tracker.events_since(rv);
-            for entry in entries {
-                if let Some(frame) = transform_entry(
-                    &config.gvr,
-                    config.namespace.as_deref(),
-                    config.query.parsed_label_selector.as_ref(),
-                    config.query.field_selector.as_deref(),
-                    entry,
-                ) {
-                    pending.push_back(frame);
+        pending.push_back(encode_bookmark(
+            &config.api_version,
+            &config.kind,
+            snapshot_rv,
+            true,
+        ));
+        snapshot_rv
+    } else {
+        match config.query.resource_version {
+            None | Some(0) => {
+                let (objects, snapshot_rv) = config
+                    .tracker
+                    .list_with_version(&config.gvr, config.namespace.as_deref())?;
+                for obj in objects {
+                    if matches_selectors(
+                        &obj,
+                        config.query.parsed_label_selector.as_ref(),
+                        config.query.field_selector.as_deref(),
+                    ) {
+                        pending.push_back(encode_event("ADDED", &obj));
+                    }
                 }
+                snapshot_rv
             }
-            rv.max(latest_rv)
+            Some(rv) => {
+                let (entries, latest_rv) = config.tracker.events_since(rv);
+                for entry in entries {
+                    if let Some(frame) = transform_entry(
+                        &config.gvr,
+                        config.namespace.as_deref(),
+                        config.query.parsed_label_selector.as_ref(),
+                        config.query.field_selector.as_deref(),
+                        entry,
+                    ) {
+                        pending.push_back(frame);
+                    }
+                }
+                rv.max(latest_rv)
+            }
         }
     };
 
@@ -155,16 +237,24 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
     let state = WatchStreamState {
         tracker: config.tracker,
         gvr: config.gvr,
+        api_version: config.api_version,
+        kind: config.kind,
         namespace: config.namespace,
         label_selector: config.query.parsed_label_selector,
         field_selector: config.query.field_selector,
+        allow_watch_bookmarks: config.query.allow_watch_bookmarks,
         cursor,
         pending,
         rev_rx,
         deadline,
+        done: false,
     };
 
     let event_stream = stream::unfold(state, |mut state| async move {
+        if state.done {
+            return None;
+        }
+
         loop {
             if let Some(bytes) = state.pending.pop_front() {
                 return Some((Ok::<Frame<Bytes>, BoxError>(Frame::data(bytes)), state));
@@ -190,24 +280,67 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
             }
 
             let cursor = state.cursor;
-            if let Some(deadline) = state.deadline.as_mut() {
+            let timed_out = if let Some(deadline) = state.deadline.as_mut() {
                 let wait = state.rev_rx.wait_for(|&rv| rv > cursor);
                 pin_mut!(wait);
                 match select(deadline.as_mut(), wait).await {
-                    Either::Left(_) => return None,
+                    Either::Left(_) => true,
                     Either::Right((res, _)) => {
                         if res.is_err() {
                             return None;
                         }
+                        false
                     }
                 }
-            } else if state.rev_rx.wait_for(|&rv| rv > cursor).await.is_err() {
+            } else {
+                if state.rev_rx.wait_for(|&rv| rv > cursor).await.is_err() {
+                    return None;
+                }
+                false
+            };
+
+            if timed_out {
+                if state.allow_watch_bookmarks {
+                    // Emit `state.cursor` (not `current_resource_version`) so any write
+                    // racing with timeout is never skipped on client reconnect, and a
+                    // watch starting at a future RV never regresses backwards.
+                    let bookmark =
+                        encode_bookmark(&state.api_version, &state.kind, state.cursor, false);
+                    state.done = true;
+                    return Some((Ok::<Frame<Bytes>, BoxError>(Frame::data(bookmark)), state));
+                }
                 return None;
             }
         }
     });
 
     Ok(StreamBody::new(event_stream).boxed_unsync())
+}
+
+/// Build a finite watch body from values returned by a [`crate::interceptor::WatchInterceptor`].
+pub(crate) fn build_static_watch_body(events: Vec<Value>) -> ResponseBody {
+    let frames: Vec<std::result::Result<Frame<Bytes>, BoxError>> = events
+        .into_iter()
+        .map(|val| {
+            let is_envelope = val.as_object().is_some_and(|m| {
+                !m.contains_key("kind")
+                    && m.contains_key("object")
+                    && m.get("type").and_then(Value::as_str).is_some_and(|t| {
+                        matches!(t, "ADDED" | "MODIFIED" | "DELETED" | "BOOKMARK" | "ERROR")
+                    })
+            });
+            let bytes = if is_envelope {
+                let mut line = val.to_string();
+                line.push('\n');
+                Bytes::from(line)
+            } else {
+                encode_event("ADDED", &val)
+            };
+            Ok(Frame::data(bytes))
+        })
+        .collect();
+
+    StreamBody::new(stream::iter(frames)).boxed_unsync()
 }
 
 fn matches_selectors(
@@ -279,4 +412,21 @@ pub(crate) fn encode_event(event_type: &str, object: &Value) -> Bytes {
     .to_string();
     line.push('\n');
     Bytes::from(line)
+}
+
+fn encode_bookmark(api_version: &str, kind: &str, rv: u64, initial_events_end: bool) -> Bytes {
+    let mut metadata = serde_json::json!({
+        "resourceVersion": rv.to_string(),
+    });
+    if initial_events_end {
+        metadata["annotations"] = serde_json::json!({
+            INITIAL_EVENTS_END_ANNOTATION: "true",
+        });
+    }
+    let object = serde_json::json!({
+        "apiVersion": api_version,
+        "kind": kind,
+        "metadata": metadata,
+    });
+    encode_event("BOOKMARK", &object)
 }
