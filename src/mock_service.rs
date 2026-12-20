@@ -17,6 +17,7 @@ use http::{Request, Response, StatusCode};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use kube::api::{ListParams, PatchParams, PostParams};
 use kube::client::Body as KubeBody;
+use kube::core::SelectorExt;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::task::{Context, Poll};
@@ -221,6 +222,15 @@ impl MockService {
         Ok(())
     }
 
+    /// Decode an `application/x-www-form-urlencoded` query parameter value
+    /// (converting `+` to space before percent-decoding so `%2B` decodes to `+`).
+    pub(crate) fn decode_query_value(value: &str) -> String {
+        let with_spaces = value.replace('+', " ");
+        urlencoding::decode(&with_spaces)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or(with_spaces)
+    }
+
     /// Parse query parameters from URL and create `PatchParams`
     ///
     /// Extracts `fieldManager` and `force` from URL query string. All other
@@ -231,12 +241,11 @@ impl MockService {
         if let Some(query_str) = query {
             for pair in query_str.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
-                    let decoded_value =
-                        urlencoding::decode(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                    let decoded_value = Self::decode_query_value(value);
 
                     match key {
                         "fieldManager" => {
-                            params.field_manager = Some(decoded_value.to_string());
+                            params.field_manager = Some(decoded_value);
                         }
                         "force" => {
                             params.force = decoded_value == "true";
@@ -260,21 +269,18 @@ impl MockService {
         if let Some(query_str) = query {
             for pair in query_str.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
-                    let decoded_value =
-                        urlencoding::decode(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                    let decoded_value = Self::decode_query_value(value);
 
                     match key {
-                        "labelSelector" => params.label_selector = Some(decoded_value.to_string()),
-                        "fieldSelector" => params.field_selector = Some(decoded_value.to_string()),
+                        "labelSelector" => params.label_selector = Some(decoded_value),
+                        "fieldSelector" => params.field_selector = Some(decoded_value),
                         "limit" => {
                             if let Ok(limit_val) = decoded_value.parse::<u32>() {
                                 params.limit = Some(limit_val);
                             }
                         }
-                        "continue" => params.continue_token = Some(decoded_value.to_string()),
-                        "resourceVersion" => {
-                            params.resource_version = Some(decoded_value.to_string())
-                        }
+                        "continue" => params.continue_token = Some(decoded_value),
+                        "resourceVersion" => params.resource_version = Some(decoded_value),
                         _ => {} // Ignore unknown parameters
                     }
                 }
@@ -295,12 +301,11 @@ impl MockService {
         if let Some(query_str) = query {
             for pair in query_str.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
-                    let decoded_value =
-                        urlencoding::decode(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                    let decoded_value = Self::decode_query_value(value);
 
                     match key {
                         "propagationPolicy" => {
-                            propagation_policy = Some(decoded_value.to_string());
+                            propagation_policy = Some(decoded_value);
                         }
                         "orphanDependents" => {
                             orphan_dependents = Some(decoded_value == "true");
@@ -314,14 +319,15 @@ impl MockService {
         (propagation_policy, orphan_dependents)
     }
 
-    /// Check if object matches label selector
-    pub(crate) fn matches_label_selector(obj: &Value, selector: &str) -> bool {
-        let labels_obj = obj
+    /// Check if object matches a pre-parsed label selector
+    pub(crate) fn matches_parsed_label_selector(
+        obj: &Value,
+        selector: &kube::core::Selector,
+    ) -> bool {
+        let labels: BTreeMap<String, String> = obj
             .get("metadata")
             .and_then(|m| m.get("labels"))
-            .and_then(|l| l.as_object());
-
-        let labels: BTreeMap<String, String> = labels_obj
+            .and_then(|l| l.as_object())
             .map(|obj| {
                 obj.iter()
                     .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
@@ -329,7 +335,13 @@ impl MockService {
             })
             .unwrap_or_default();
 
-        label_selector::matches_label_selector(&labels, selector).unwrap_or(false)
+        selector.matches(&labels)
+    }
+
+    /// Check if object matches label selector
+    fn matches_label_selector(obj: &Value, selector: &str) -> bool {
+        label_selector::parse_label_selector(selector)
+            .is_ok_and(|parsed| Self::matches_parsed_label_selector(obj, &parsed))
     }
 
     /// Check if object matches field selector (uses pre-registered fields)
@@ -338,15 +350,26 @@ impl MockService {
 
         for requirement in selector.split(',') {
             let requirement = requirement.trim();
-            if let Some((field, expected_value)) = requirement.split_once('=') {
-                let field = field.trim_end_matches('=');
-                let expected_value = expected_value.trim();
+            if requirement.is_empty() {
+                continue;
+            }
+            let (field, expected_value, negated) =
+                if let Some((f, v)) = requirement.split_once("!=") {
+                    (f.trim(), v.trim(), true)
+                } else if let Some((f, v)) = requirement.split_once("==") {
+                    (f.trim(), v.trim(), false)
+                } else if let Some((f, v)) = requirement.split_once('=') {
+                    (f.trim(), v.trim(), false)
+                } else {
+                    continue;
+                };
 
-                let values = extract_preregistered_field_value(obj, field, kind);
-
-                if !values.is_some_and(|v| v.iter().any(|val| val == expected_value)) {
-                    return false;
-                }
+            let Some(values) = extract_preregistered_field_value(obj, field, kind) else {
+                return false;
+            };
+            let matched = values.iter().any(|val| val == expected_value);
+            if matched == negated {
+                return false;
             }
         }
         true

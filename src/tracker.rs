@@ -459,17 +459,17 @@ impl TrackerState {
             .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
             .and_then(|ns_objects| ns_objects.remove(name))
             .ok_or_else(|| gvr.not_found_error(namespace, name))?;
-        let (data, event_obj) = match final_data {
+        let (data, prev_object, event_obj) = match final_data {
             Some(data) => {
                 let event_obj = data.clone();
-                (data, event_obj)
+                (data, Some(stored.data), event_obj)
             }
             None => {
                 self.resource_version += 1;
                 let mut event_obj = stored.data.clone();
                 event_obj["metadata"]["resourceVersion"] =
                     Value::from(self.resource_version.to_string());
-                (stored.data, event_obj)
+                (stored.data, None, event_obj)
             }
         };
         self.events.push(WatchLogEntry {
@@ -477,7 +477,7 @@ impl TrackerState {
             gvr: gvr.clone(),
             namespace: namespace.to_string(),
             event_type: WatchEventType::Deleted,
-            prev_object: None,
+            prev_object,
             object: event_obj,
         });
         Ok((data, stored.metadata.uid))

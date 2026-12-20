@@ -1,6 +1,7 @@
 //! Kubernetes Watch stream implementation for [`crate::mock_service::MockService`].
 
 use crate::error::Error;
+use crate::label_selector;
 use crate::mock_service::{BoxError, MockService, ResponseBody};
 use crate::tracker::{ObjectTracker, WatchEventType, WatchLogEntry, GVR};
 use bytes::Bytes;
@@ -8,6 +9,7 @@ use futures::future::{select, Either};
 use futures::{pin_mut, stream};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
+use kube::core::Selector;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -15,10 +17,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Parsed query parameters for a Watch request (`GET /.../{resource}?watch=true`).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct WatchQuery {
     pub resource_version: Option<u64>,
+    #[allow(dead_code)] // Used by WatchInterceptor context in Phase 2
     pub label_selector: Option<String>,
+    pub parsed_label_selector: Option<Selector>,
     pub field_selector: Option<String>,
     pub timeout_seconds: Option<u64>,
 }
@@ -46,8 +50,7 @@ impl WatchQuery {
 
         for pair in query_str.split('&') {
             if let Some((key, value)) = pair.split_once('=') {
-                let decoded =
-                    urlencoding::decode(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                let decoded = MockService::decode_query_value(value);
                 match key {
                     "resourceVersion" if !decoded.is_empty() => {
                         let rv = decoded.parse::<u64>().map_err(|_| {
@@ -58,10 +61,13 @@ impl WatchQuery {
                         parsed.resource_version = Some(rv);
                     }
                     "labelSelector" if !decoded.is_empty() => {
-                        parsed.label_selector = Some(decoded.into_owned());
+                        let sel = label_selector::parse_label_selector(&decoded)
+                            .map_err(|e| format!("invalid labelSelector {decoded:?}: {e}"))?;
+                        parsed.label_selector = Some(decoded);
+                        parsed.parsed_label_selector = Some(sel);
                     }
                     "fieldSelector" if !decoded.is_empty() => {
-                        parsed.field_selector = Some(decoded.into_owned());
+                        parsed.field_selector = Some(decoded);
                     }
                     "timeoutSeconds" if !decoded.is_empty() => {
                         let secs = decoded.parse::<u64>().map_err(|_| {
@@ -91,7 +97,7 @@ struct WatchStreamState {
     tracker: Arc<ObjectTracker>,
     gvr: GVR,
     namespace: Option<String>,
-    label_selector: Option<String>,
+    label_selector: Option<Selector>,
     field_selector: Option<String>,
     cursor: u64,
     pending: VecDeque<Bytes>,
@@ -114,7 +120,7 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
             for obj in objects {
                 if matches_selectors(
                     &obj,
-                    config.query.label_selector.as_deref(),
+                    config.query.parsed_label_selector.as_ref(),
                     config.query.field_selector.as_deref(),
                 ) {
                     pending.push_back(encode_event("ADDED", &obj));
@@ -128,7 +134,7 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
                 if let Some(frame) = transform_entry(
                     &config.gvr,
                     config.namespace.as_deref(),
-                    config.query.label_selector.as_deref(),
+                    config.query.parsed_label_selector.as_ref(),
                     config.query.field_selector.as_deref(),
                     entry,
                 ) {
@@ -139,16 +145,18 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
         }
     };
 
+    // Per kube-apiserver, timeoutSeconds=0 means "no client-specified timeout".
     let deadline = config
         .query
         .timeout_seconds
+        .filter(|&secs| secs > 0)
         .map(|secs| Box::pin(tokio::time::sleep(Duration::from_secs(secs))));
 
     let state = WatchStreamState {
         tracker: config.tracker,
         gvr: config.gvr,
         namespace: config.namespace,
-        label_selector: config.query.label_selector,
+        label_selector: config.query.parsed_label_selector,
         field_selector: config.query.field_selector,
         cursor,
         pending,
@@ -169,7 +177,7 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
                     if let Some(frame) = transform_entry(
                         &state.gvr,
                         state.namespace.as_deref(),
-                        state.label_selector.as_deref(),
+                        state.label_selector.as_ref(),
                         state.field_selector.as_deref(),
                         entry,
                     ) {
@@ -204,11 +212,11 @@ pub(crate) fn build_watch_body(config: WatchStreamConfig) -> Result<ResponseBody
 
 fn matches_selectors(
     obj: &Value,
-    label_selector: Option<&str>,
+    label_selector: Option<&Selector>,
     field_selector: Option<&str>,
 ) -> bool {
     if let Some(ls) = label_selector {
-        if !MockService::matches_label_selector(obj, ls) {
+        if !MockService::matches_parsed_label_selector(obj, ls) {
             return false;
         }
     }
@@ -223,7 +231,7 @@ fn matches_selectors(
 fn transform_entry(
     gvr: &GVR,
     namespace: Option<&str>,
-    label_selector: Option<&str>,
+    label_selector: Option<&Selector>,
     field_selector: Option<&str>,
     entry: WatchLogEntry,
 ) -> Option<Bytes> {
@@ -243,7 +251,8 @@ fn transform_entry(
             matches(&entry.object).then(|| encode_event("ADDED", &entry.object))
         }
         WatchEventType::Deleted => {
-            matches(&entry.object).then(|| encode_event("DELETED", &entry.object))
+            let filter_target = entry.prev_object.as_ref().unwrap_or(&entry.object);
+            matches(filter_target).then(|| encode_event("DELETED", &entry.object))
         }
         WatchEventType::Modified => {
             let prev_matched = entry.prev_object.as_ref().is_some_and(matches);

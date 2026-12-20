@@ -518,4 +518,281 @@ mod tests {
             other => panic!("expected Deleted(child), got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn test_watch_set_based_label_selector_and_invalid_selector_400() {
+        let client = ClientBuilder::new()
+            .with_object(pod_with_labels("prod-pod", &[("env", "prod")]))
+            .with_object(pod_with_labels("dev-pod", &[("env", "dev")]))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        // kube form-encodes spaces as `+`, so `env in (prod,staging)` tests `+` decoding
+        let wp = WatchParams::default().labels("env in (prod,staging)");
+        let mut stream = Box::pin(pods.watch(&wp, "0").await.unwrap());
+
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("prod-pod")),
+            other => panic!("expected Added(prod-pod), got {other:?}"),
+        }
+
+        // Create matching staging pod -> delivered
+        pods.create(
+            &PostParams::default(),
+            &pod_with_labels("staging-pod", &[("env", "staging")]),
+        )
+        .await
+        .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("staging-pod")),
+            other => panic!("expected Added(staging-pod), got {other:?}"),
+        }
+
+        // Invalid labelSelector returns 400 BadRequest
+        let bad = WatchParams::default().labels("env in prod");
+        let err = match pods.watch(&bad, "1").await {
+            Ok(_) => panic!("expected 400 for invalid labelSelector"),
+            Err(e) => e,
+        };
+        match err {
+            kube::Error::Api(status) => {
+                assert_eq!(status.code, 400);
+                assert_eq!(status.reason, "BadRequest");
+            }
+            other => panic!("expected Api 400, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_watch_field_selector_double_eq_and_not_eq() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        let eq_wp = WatchParams::default().fields("metadata.name==target");
+        let mut eq_stream = Box::pin(pods.watch(&eq_wp, "1").await.unwrap());
+
+        let ne_wp = WatchParams::default().fields("metadata.name!=ignored");
+        let mut ne_stream = Box::pin(pods.watch(&ne_wp, "1").await.unwrap());
+
+        pods.create(&PostParams::default(), &pod_with_labels("ignored", &[]))
+            .await
+            .unwrap();
+        pods.create(&PostParams::default(), &pod_with_labels("target", &[]))
+            .await
+            .unwrap();
+
+        match eq_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("target")),
+            other => panic!("expected Added(target) for == selector, got {other:?}"),
+        }
+        match ne_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("target")),
+            other => panic!("expected Added(target) for != selector, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_watch_timeout_zero_does_not_close_and_invalid_timeout_returns_400() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: Api<Pod> = Api::namespaced(client.clone(), "default");
+
+        // timeoutSeconds=0 means "no client timeout" and must keep streaming
+        let wp = WatchParams::default().timeout(0);
+        let mut stream = Box::pin(pods.watch(&wp, "1").await.unwrap());
+
+        tokio::time::advance(Duration::from_secs(600)).await;
+        pods.create(&PostParams::default(), &pod_with_labels("still-open", &[]))
+            .await
+            .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("still-open")),
+            other => panic!("expected Added(still-open), got {other:?}"),
+        }
+
+        // Non-numeric timeoutSeconds -> 400
+        let req =
+            http::Request::get("/api/v1/namespaces/default/pods?watch=true&timeoutSeconds=abc")
+                .body(Vec::new())
+                .unwrap();
+        let err = client.request_text(req).await.unwrap_err();
+        match err {
+            kube::Error::Api(status) => assert_eq!(status.code, 400),
+            other => panic!("expected Api 400, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_watch_finalizer_removal_filters_on_pre_deletion_labels() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        let mut pod = pod_with_labels("held", &[("app", "web")]);
+        pod.metadata.finalizers = Some(vec!["example.com/hold".to_string()]);
+        pods.create(&PostParams::default(), &pod).await.unwrap();
+        pods.delete("held", &DeleteParams::default()).await.unwrap();
+
+        let rv = pods
+            .list(&ListParams::default())
+            .await
+            .unwrap()
+            .metadata
+            .resource_version
+            .unwrap();
+
+        let mut web_stream = Box::pin(
+            pods.watch(&WatchParams::default().labels("app=web"), &rv)
+                .await
+                .unwrap(),
+        );
+        let mut other_stream = Box::pin(
+            pods.watch(&WatchParams::default().labels("app=other"), &rv)
+                .await
+                .unwrap(),
+        );
+
+        // Simultaneously remove last finalizer and mutate label from web -> other
+        pods.patch(
+            "held",
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "metadata": {
+                    "finalizers": null,
+                    "labels": {"app": "other"}
+                }
+            })),
+        )
+        .await
+        .unwrap();
+
+        // Watcher for `app=web` must receive DELETED
+        match web_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Deleted(p) => assert_eq!(p.metadata.name.as_deref(), Some("held")),
+            other => panic!("expected Deleted(held) for app=web, got {other:?}"),
+        }
+
+        // Watcher for `app=other` must NOT get a phantom DELETED; next event must be a newly created pod
+        pods.create(
+            &PostParams::default(),
+            &pod_with_labels("real-other", &[("app", "other")]),
+        )
+        .await
+        .unwrap();
+        match other_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("real-other")),
+            other => panic!("expected Added(real-other), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_watch_empty_rv_future_rv_orphan_delete_and_concurrent_watchers() {
+        let client = ClientBuilder::new()
+            .with_object(pod_with_labels("seed", &[]))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        // Empty resourceVersion snapshots current objects
+        let mut empty_rv_stream = Box::pin(pods.watch(&WatchParams::default(), "").await.unwrap());
+        match empty_rv_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("seed")),
+            other => panic!("expected Added(seed), got {other:?}"),
+        }
+        // Dropping one watcher mid-wait must not affect other watchers
+        drop(empty_rv_stream);
+
+        // Future resourceVersion waits until RV advances past it
+        let mut future_stream = Box::pin(pods.watch(&WatchParams::default(), "5").await.unwrap());
+
+        // Orphan delete emits MODIFIED (orphan mark) -> MODIFIED (child ownerRef stripped) -> DELETED
+        let owner = pods
+            .create(&PostParams::default(), &pod_with_labels("owner", &[]))
+            .await
+            .unwrap(); // RV 3
+        let mut child = pod_with_labels("child", &[]);
+        child.metadata.owner_references = Some(vec![
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                api_version: "v1".to_string(),
+                kind: "Pod".to_string(),
+                name: "owner".to_string(),
+                uid: owner.metadata.uid.unwrap(),
+                ..Default::default()
+            },
+        ]);
+        pods.create(&PostParams::default(), &child).await.unwrap(); // RV 4
+        let rv_before_orphan = pods
+            .list(&ListParams::default())
+            .await
+            .unwrap()
+            .metadata
+            .resource_version
+            .unwrap();
+
+        let mut orphan_stream = Box::pin(
+            pods.watch(&WatchParams::default(), &rv_before_orphan)
+                .await
+                .unwrap(),
+        );
+        pods.delete("owner", &DeleteParams::orphan()).await.unwrap(); // RVs 5, 6, 7
+
+        match orphan_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Modified(p) => {
+                assert_eq!(p.metadata.name.as_deref(), Some("owner"));
+                assert!(p.metadata.deletion_timestamp.is_some());
+            }
+            other => panic!("expected Modified(owner), got {other:?}"),
+        }
+        match orphan_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Modified(p) => {
+                assert_eq!(p.metadata.name.as_deref(), Some("child"));
+                assert!(p.metadata.owner_references.is_none());
+            }
+            other => panic!("expected Modified(child), got {other:?}"),
+        }
+        match orphan_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Deleted(p) => assert_eq!(p.metadata.name.as_deref(), Some("owner")),
+            other => panic!("expected Deleted(owner), got {other:?}"),
+        }
+
+        // Future stream watching from RV 5 sees RV 6 (child Modified) and RV 7 (owner Deleted), skipping <= 5
+        match future_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Modified(p) => assert_eq!(p.metadata.name.as_deref(), Some("child")),
+            other => panic!("expected future Modified(child), got {other:?}"),
+        }
+        match future_stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Deleted(p) => assert_eq!(p.metadata.name.as_deref(), Some("owner")),
+            other => panic!("expected future Deleted(owner), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_interceptor_override_carries_live_rv_into_watch() {
+        use crate::interceptor;
+
+        let client = ClientBuilder::new()
+            .with_interceptor_funcs(interceptor::Funcs::new().list(|_ctx| Ok(Some(vec![]))))
+            .build()
+            .await
+            .unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "default");
+
+        pods.create(&PostParams::default(), &pod_with_labels("hidden", &[]))
+            .await
+            .unwrap();
+        let list = pods.list(&ListParams::default()).await.unwrap();
+        assert!(list.items.is_empty());
+        let rv = list.metadata.resource_version.unwrap();
+        assert_eq!(rv, "2");
+
+        let mut stream = Box::pin(pods.watch(&WatchParams::default(), &rv).await.unwrap());
+        pods.create(&PostParams::default(), &pod_with_labels("after", &[]))
+            .await
+            .unwrap();
+        match stream.try_next().await.unwrap().unwrap() {
+            WatchEvent::Added(p) => assert_eq!(p.metadata.name.as_deref(), Some("after")),
+            other => panic!("expected Added(after), got {other:?}"),
+        }
+    }
 }
