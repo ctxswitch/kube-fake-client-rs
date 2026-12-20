@@ -1593,4 +1593,109 @@ mod tests {
             .unwrap();
         assert!(tracker.get(&ns_gvr, "", "team-a").is_err());
     }
+
+    // ============================================================================
+    // TrackerState Seam & Version Tests
+    // ============================================================================
+
+    #[test]
+    fn test_list_with_version_reflects_latest_rv() {
+        let tracker = ObjectTracker::default();
+        let gvr = GVR::new("", "v1", "pods");
+        let gvk = GVK::new("", "v1", "Pod");
+
+        let (items, rv) = tracker.list_with_version(&gvr, Some("default")).unwrap();
+        assert!(items.is_empty());
+        assert_eq!(rv, 0);
+
+        let mut pod = tracker
+            .create(
+                &gvr,
+                &gvk,
+                create_test_object("pod-1", "default"),
+                "default",
+            )
+            .unwrap();
+        let (items, rv) = tracker.list_with_version(&gvr, Some("default")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(rv, 1);
+
+        pod["metadata"]["labels"] = json!({"env": "test"});
+        tracker.update(&gvr, &gvk, pod, "default", false).unwrap();
+        let (items, rv) = tracker.list_with_version(&gvr, Some("default")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(rv, 2);
+
+        let mut seeded = create_test_object("pod-2", "default");
+        seeded["metadata"]["resourceVersion"] = json!("500");
+        tracker.add(&gvr, &gvk, seeded, "default").unwrap();
+        let (items, rv) = tracker.list_with_version(&gvr, Some("default")).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(rv, 500);
+    }
+
+    #[test]
+    fn test_add_with_high_rv_advances_subsequent_creates() {
+        let tracker = ObjectTracker::default();
+        let gvr = GVR::new("", "v1", "pods");
+        let gvk = GVK::new("", "v1", "Pod");
+
+        let mut seeded = create_test_object("seeded", "default");
+        seeded["metadata"]["resourceVersion"] = json!("500");
+        let added = tracker.add(&gvr, &gvk, seeded, "default").unwrap();
+        assert_eq!(added["metadata"]["resourceVersion"], "500");
+
+        let created = tracker
+            .create(
+                &gvr,
+                &gvk,
+                create_test_object("created", "default"),
+                "default",
+            )
+            .unwrap();
+        assert_eq!(created["metadata"]["resourceVersion"], "501");
+    }
+
+    #[test]
+    fn test_delete_cascade_on_orphan_finalizer_only_removes_without_orphan() {
+        let tracker = ObjectTracker::default();
+        let gvr = GVR::new("", "v1", "pods");
+        let gvk = GVK::new("", "v1", "Pod");
+
+        let mut pod = create_test_object("orphan-only", "default");
+        pod["metadata"]["finalizers"] = json!(["orphan"]);
+        tracker.create(&gvr, &gvk, pod, "default").unwrap();
+
+        let deleted = tracker
+            .delete(&gvr, "default", "orphan-only", DeletePropagation::Cascade)
+            .unwrap();
+        assert!(deleted["metadata"].get("finalizers").is_none());
+        assert!(tracker.get(&gvr, "default", "orphan-only").is_err());
+    }
+
+    #[test]
+    fn test_orphan_delete_marks_in_single_rv_step() {
+        let tracker = ObjectTracker::default();
+        let gvr = GVR::new("", "v1", "pods");
+        let gvk = GVK::new("", "v1", "Pod");
+
+        let mut pod = create_test_object("held", "default");
+        pod["metadata"]["finalizers"] = json!(["example.com/a"]);
+        let created = tracker.create(&gvr, &gvk, pod, "default").unwrap();
+        assert_eq!(created["metadata"]["resourceVersion"], "1");
+
+        let marked = tracker
+            .delete(&gvr, "default", "held", DeletePropagation::Orphan)
+            .unwrap();
+        assert_eq!(marked["metadata"]["resourceVersion"], "2");
+        assert_eq!(
+            marked["metadata"]["finalizers"],
+            json!(["example.com/a", "orphan"])
+        );
+        assert!(marked["metadata"]["deletionTimestamp"].is_string());
+
+        let stored = tracker.get(&gvr, "default", "held").unwrap();
+        assert_eq!(stored["metadata"]["resourceVersion"], "3");
+        assert_eq!(stored["metadata"]["finalizers"], json!(["example.com/a"]));
+    }
 }

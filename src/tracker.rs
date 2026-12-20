@@ -11,7 +11,6 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, trace};
 
@@ -147,28 +146,281 @@ fn orphans_by_default(gvr: &GVR) -> bool {
     )
 }
 
+/// Adds or removes the `orphan` finalizer on `meta`, returning whether it
+/// changed. An `orphan` that is already present keeps its position.
+fn apply_orphan_finalizer(meta: &mut ObjectMeta, present: bool) -> bool {
+    if has_orphan_finalizer(meta) == present {
+        return false;
+    }
+
+    let finalizers = meta.finalizers.get_or_insert_default();
+    if present {
+        finalizers.push(ORPHAN_FINALIZER.to_string());
+    } else {
+        finalizers.retain(|finalizer| finalizer != ORPHAN_FINALIZER);
+    }
+    if finalizers.is_empty() {
+        meta.finalizers = None;
+    }
+    true
+}
+
+/// Marks `meta` as terminating the way kube-apiserver's `markAsDeleting` does:
+/// bumps `generation` on the first mark, sets `deletionTimestamp` to now unless
+/// an earlier one is set, and sets `deletionGracePeriodSeconds` to 0. Returns
+/// whether any field changed.
+fn apply_deleting_fields(meta: &mut ObjectMeta) -> bool {
+    let now = jiff::Timestamp::now();
+    let mut changed = false;
+
+    if meta.deletion_timestamp.is_none() && meta.generation.is_some_and(|g| g > 0) {
+        meta.generation = Some(increment_generation(meta.generation));
+        changed = true;
+    }
+    if meta.deletion_timestamp.as_ref().is_none_or(|ts| ts.0 > now) {
+        meta.deletion_timestamp = Some(Time(now));
+        changed = true;
+    }
+    if meta.deletion_grace_period_seconds != Some(0) {
+        meta.deletion_grace_period_seconds = Some(0);
+        changed = true;
+    }
+    changed
+}
+
+fn strip_owner_reference(meta: &mut ObjectMeta, owner_uid: &str) -> bool {
+    let Some(existing) = meta.owner_references.take() else {
+        return false;
+    };
+    let before = existing.len();
+    let remaining: Vec<_> = existing
+        .into_iter()
+        .filter(|reference| reference.uid != owner_uid)
+        .collect();
+    let changed = remaining.len() != before;
+    meta.owner_references = (!remaining.is_empty()).then_some(remaining);
+    changed
+}
+
+struct TrackerState {
+    objects: ObjectStorage,
+    resource_version: u64,
+}
+
+impl TrackerState {
+    fn new() -> Self {
+        Self {
+            objects: HashMap::new(),
+            resource_version: 0,
+        }
+    }
+
+    fn next_resource_version(&mut self) -> String {
+        self.resource_version += 1;
+        self.resource_version.to_string()
+    }
+
+    /// Advances the counter if a seeded object carried a higher numeric RV, so
+    /// subsequent writes and `list_with_version` never move backwards.
+    fn advance_resource_version_from(&mut self, rv: &str) {
+        if let Ok(parsed) = rv.parse::<u64>() {
+            if parsed > self.resource_version {
+                self.resource_version = parsed;
+            }
+        }
+    }
+
+    fn get(&self, gvr: &GVR, namespace: &str, name: &str) -> Option<&StoredObject> {
+        self.objects
+            .get(gvr)
+            .and_then(|gvr_objects| gvr_objects.get(namespace))
+            .and_then(|ns_objects| ns_objects.get(name))
+    }
+
+    fn contains(&self, gvr: &GVR, namespace: &str, name: &str) -> bool {
+        self.get(gvr, namespace, name).is_some()
+    }
+
+    fn list(&self, gvr: &GVR, namespace: Option<&str>) -> Vec<Value> {
+        // If no objects of this type exist, return empty list (matches Kubernetes API behavior)
+        let Some(gvr_objects) = self.objects.get(gvr) else {
+            return Vec::new();
+        };
+
+        match namespace {
+            Some(ns) => gvr_objects
+                .get(ns)
+                .map(|objs| objs.values().map(|s| s.data.clone()).collect())
+                .unwrap_or_default(),
+            None => gvr_objects
+                .values()
+                .flat_map(|objs| objs.values().map(|s| s.data.clone()))
+                .collect(),
+        }
+    }
+
+    fn namespace_has_content(&self, namespace: &str) -> bool {
+        self.objects.values().any(|namespaces| {
+            namespaces
+                .get(namespace)
+                .is_some_and(|objs| !objs.is_empty())
+        })
+    }
+
+    fn namespace_contents(&self, namespace: &str) -> Vec<(GVR, String)> {
+        self.objects
+            .iter()
+            .filter_map(|(gvr, namespaces)| namespaces.get(namespace).map(|objs| (gvr, objs)))
+            .flat_map(|(gvr, objs)| objs.keys().map(move |obj| (gvr.clone(), obj.clone())))
+            .collect()
+    }
+
+    /// Returns all objects in `self.objects` that list `owner_uid` in their
+    /// `ownerReferences`, respecting Kubernetes ownership scope rules:
+    ///
+    /// - Cluster-scoped owner (`owner_namespace` is `""`): scans ALL namespace
+    ///   buckets, since cluster-scoped resources can own dependents in any namespace.
+    /// - Namespaced owner: scans ONLY the owner's namespace, since namespaced
+    ///   resources cannot own cluster-scoped resources or resources in other namespaces.
+    fn find_dependents(
+        &self,
+        owner_uid: &str,
+        owner_namespace: &str,
+    ) -> Vec<(GVR, String, String)> {
+        let mut dependents = Vec::new();
+
+        for (gvr, namespaces) in &self.objects {
+            if owner_namespace.is_empty() {
+                for (ns, ns_objects) in namespaces {
+                    for (name, stored) in ns_objects {
+                        if stored
+                            .metadata
+                            .owner_references
+                            .as_ref()
+                            .is_some_and(|refs| refs.iter().any(|r| r.uid == owner_uid))
+                        {
+                            dependents.push((gvr.clone(), ns.clone(), name.clone()));
+                        }
+                    }
+                }
+            } else if let Some(ns_objects) = namespaces.get(owner_namespace) {
+                for (name, stored) in ns_objects {
+                    if stored
+                        .metadata
+                        .owner_references
+                        .as_ref()
+                        .is_some_and(|refs| refs.iter().any(|r| r.uid == owner_uid))
+                    {
+                        dependents.push((gvr.clone(), owner_namespace.to_string(), name.clone()));
+                    }
+                }
+            }
+        }
+
+        dependents
+    }
+
+    /// Inserts a new (or seeded) object into storage.
+    fn insert_object(
+        &mut self,
+        gvr: &GVR,
+        namespace: &str,
+        name: &str,
+        stored: StoredObject,
+    ) -> Option<StoredObject> {
+        self.objects
+            .entry(gvr.clone())
+            .or_default()
+            .entry(namespace.to_string())
+            .or_default()
+            .insert(name.to_string(), stored)
+    }
+
+    /// Replaces an existing object in storage, returning the previous entry.
+    fn replace_object(
+        &mut self,
+        gvr: &GVR,
+        namespace: &str,
+        name: &str,
+        stored: StoredObject,
+    ) -> Result<StoredObject> {
+        self.objects
+            .get_mut(gvr)
+            .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
+            .and_then(|ns_objects| ns_objects.insert(name.to_string(), stored))
+            .ok_or_else(|| gvr.not_found_error(namespace, name))
+    }
+
+    /// Mutates an existing object in place via `mutate`.
+    ///
+    /// Returns `Ok(None)` when `mutate` reports no change, leaving
+    /// `resource_version` untouched. When `mutate` returns `Ok(true)`, bumps
+    /// `resource_version`, syncs `stored.data["metadata"]`, and returns
+    /// `Ok(Some((prev_data, new_data)))`.
+    fn mutate_object<F>(
+        &mut self,
+        gvr: &GVR,
+        namespace: &str,
+        name: &str,
+        mutate: F,
+    ) -> Result<Option<(Value, Value)>>
+    where
+        F: FnOnce(&mut StoredObject) -> Result<bool>,
+    {
+        let stored = self
+            .objects
+            .get_mut(gvr)
+            .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
+            .and_then(|ns_objects| ns_objects.get_mut(name))
+            .ok_or_else(|| gvr.not_found_error(namespace, name))?;
+        let prev = stored.data.clone();
+        if !mutate(stored)? {
+            return Ok(None);
+        }
+        self.resource_version += 1;
+        stored.metadata.resource_version = Some(self.resource_version.to_string());
+        stored.data["metadata"] = serde_json::to_value(&stored.metadata)?;
+        Ok(Some((prev, stored.data.clone())))
+    }
+
+    /// Removes an existing object from storage.
+    ///
+    /// When `final_data` is `Some` (for example after clearing the last
+    /// finalizer), that value is returned instead of the stale pre-removal
+    /// stored copy.
+    fn remove_object(
+        &mut self,
+        gvr: &GVR,
+        namespace: &str,
+        name: &str,
+        final_data: Option<Value>,
+    ) -> Result<(Value, Option<String>)> {
+        let stored = self
+            .objects
+            .get_mut(gvr)
+            .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
+            .and_then(|ns_objects| ns_objects.remove(name))
+            .ok_or_else(|| gvr.not_found_error(namespace, name))?;
+        let data = final_data.unwrap_or(stored.data);
+        Ok((data, stored.metadata.uid))
+    }
+}
+
 pub struct ObjectTracker {
-    objects: Arc<RwLock<ObjectStorage>>,
+    state: Arc<RwLock<TrackerState>>,
     with_status_subresource: Arc<RwLock<std::collections::HashSet<GVK>>>,
     with_scale_subresource: Arc<RwLock<HashMap<GVK, ScaleSubresource>>>,
-    resource_version: Arc<AtomicU64>,
     registry: Arc<ResourceRegistry>,
 }
 
 impl ObjectTracker {
     pub fn new(registry: Arc<ResourceRegistry>) -> Self {
         Self {
-            objects: Arc::new(RwLock::new(HashMap::new())),
+            state: Arc::new(RwLock::new(TrackerState::new())),
             with_status_subresource: Arc::new(RwLock::new(std::collections::HashSet::new())),
             with_scale_subresource: Arc::new(RwLock::new(HashMap::new())),
-            resource_version: Arc::new(AtomicU64::new(0)),
             registry,
         }
-    }
-
-    fn next_resource_version(&self) -> String {
-        let rv = self.resource_version.fetch_add(1, Ordering::SeqCst) + 1;
-        rv.to_string()
     }
 
     pub fn add_status_subresource(&self, gvk: GVK) {
@@ -236,24 +488,6 @@ impl ObjectTracker {
         }
     }
 
-    /// Store object in tracker storage
-    fn store_object(
-        &self,
-        gvr: &GVR,
-        namespace: &str,
-        name: &str,
-        stored: StoredObject,
-    ) -> Result<()> {
-        let mut objects = self.objects.write().expect("lock poisoned");
-        objects
-            .entry(gvr.clone())
-            .or_default()
-            .entry(namespace.to_string())
-            .or_default()
-            .insert(name.to_string(), stored);
-        Ok(())
-    }
-
     /// Extract object name from metadata
     fn extract_name(meta: &ObjectMeta) -> Result<String> {
         meta.name
@@ -277,13 +511,16 @@ impl ObjectTracker {
             )));
         }
 
+        let mut state = self.state.write().expect("lock poisoned");
+
         // Set resource version if not present or empty
-        if meta
-            .resource_version
-            .as_ref()
-            .is_none_or(|rv| rv.is_empty())
-        {
-            meta.resource_version = Some(self.next_resource_version());
+        match meta.resource_version.as_deref() {
+            None | Some("") => {
+                meta.resource_version = Some(state.next_resource_version());
+            }
+            Some(rv) => {
+                state.advance_resource_version_from(rv);
+            }
         }
 
         ensure_metadata(&mut meta, namespace);
@@ -298,7 +535,7 @@ impl ObjectTracker {
             metadata: meta,
         };
 
-        self.store_object(gvr, namespace, &name, stored)?;
+        state.insert_object(gvr, namespace, &name, stored);
         debug!("Added object: {}/{}", namespace, name);
 
         Ok(object)
@@ -316,28 +553,6 @@ impl ObjectTracker {
 
         let mut meta = self.extract_metadata(&object)?;
         let name = Self::extract_name(&meta)?;
-
-        // kube-apiserver's NamespaceLifecycle admission. `add` skips it, as
-        // seeding bypasses admission.
-        if !namespace.is_empty()
-            && self
-                .get(&namespaces_gvr(), "", namespace)
-                .is_ok_and(|ns| ns["status"]["phase"] == "Terminating")
-        {
-            return Err(Error::Forbidden {
-                kind: gvr.resource.clone(),
-                group: gvr.group.clone(),
-                name,
-                message: format!(
-                    "unable to create new content in namespace {namespace} because it is being terminated"
-                ),
-                causes: vec![kube::core::response::StatusCause {
-                    reason: "NamespaceTerminating".to_string(),
-                    message: format!("namespace {namespace} is being terminated"),
-                    field: "metadata.namespace".to_string(),
-                }],
-            });
-        }
 
         // Validate resource version not set for create
         if meta
@@ -359,8 +574,32 @@ impl ObjectTracker {
             )));
         }
 
+        let mut state = self.state.write().expect("lock poisoned");
+
+        // kube-apiserver's NamespaceLifecycle admission. `add` skips it, as
+        // seeding bypasses admission.
+        if !namespace.is_empty()
+            && state
+                .get(&namespaces_gvr(), "", namespace)
+                .is_some_and(|ns| ns.data["status"]["phase"] == "Terminating")
+        {
+            return Err(Error::Forbidden {
+                kind: gvr.resource.clone(),
+                group: gvr.group.clone(),
+                name,
+                message: format!(
+                    "unable to create new content in namespace {namespace} because it is being terminated"
+                ),
+                causes: vec![kube::core::response::StatusCause {
+                    reason: "NamespaceTerminating".to_string(),
+                    message: format!("namespace {namespace} is being terminated"),
+                    field: "metadata.namespace".to_string(),
+                }],
+            });
+        }
+
         // Check if object already exists
-        if self.get(gvr, namespace, &name).is_ok() {
+        if state.contains(gvr, namespace, &name) {
             return Err(Error::AlreadyExists {
                 kind: gvr.resource.clone(),
                 name: name.clone(),
@@ -368,7 +607,7 @@ impl ObjectTracker {
             });
         }
 
-        meta.resource_version = Some(self.next_resource_version());
+        meta.resource_version = Some(state.next_resource_version());
         ensure_metadata(&mut meta, namespace);
 
         // Clear deletion timestamp if present
@@ -391,7 +630,7 @@ impl ObjectTracker {
             metadata: meta,
         };
 
-        self.store_object(gvr, namespace, &name, stored)?;
+        state.insert_object(gvr, namespace, &name, stored);
         debug!("Created object: {}/{}", namespace, name);
 
         Ok(object)
@@ -400,12 +639,10 @@ impl ObjectTracker {
     pub fn get(&self, gvr: &GVR, namespace: &str, name: &str) -> Result<Value> {
         trace!("Getting object: {:?} {}/{}", gvr, namespace, name);
 
-        let objects = self.objects.read().expect("lock poisoned");
+        let state = self.state.read().expect("lock poisoned");
 
-        objects
-            .get(gvr)
-            .and_then(|gvr_objects| gvr_objects.get(namespace))
-            .and_then(|ns_objects| ns_objects.get(name))
+        state
+            .get(gvr, namespace, name)
             .map(|stored| stored.data.clone())
             .ok_or_else(|| gvr.not_found_error(namespace, name))
     }
@@ -447,7 +684,11 @@ impl ObjectTracker {
         let meta = self.extract_metadata(&object)?;
         let name = Self::extract_name(&meta)?;
 
-        let existing = self.get(gvr, namespace, &name)?;
+        let mut state = self.state.write().expect("lock poisoned");
+        let existing = state
+            .get(gvr, namespace, &name)
+            .map(|stored| stored.data.clone())
+            .ok_or_else(|| gvr.not_found_error(namespace, &name))?;
         let existing_meta = self.extract_metadata(&existing)?;
 
         // Validate resource version for optimistic locking
@@ -536,7 +777,7 @@ impl ObjectTracker {
             return Ok(existing);
         }
 
-        new_meta.resource_version = Some(self.next_resource_version());
+        new_meta.resource_version = Some(state.next_resource_version());
         object["metadata"] = serde_json::to_value(&new_meta)?;
 
         // The last finalizer was removed. The stored copy still carries the old
@@ -544,12 +785,10 @@ impl ObjectTracker {
         // kube-apiserver, return the request object. A terminating Namespace
         // that still holds objects stays: kube-apiserver keeps it on
         // `spec.finalizers` until the namespace controller has emptied it.
-        if should_be_deleted(&new_meta) {
-            let mut objects = self.objects.write().expect("lock poisoned");
-            if !(*gvr == namespaces_gvr() && Self::namespace_has_content_locked(&objects, &name)) {
-                self.remove_locked(&mut objects, gvr, namespace, &name)?;
-                return Ok(object);
-            }
+        if should_be_deleted(&new_meta)
+            && !(*gvr == namespaces_gvr() && state.namespace_has_content(&name))
+        {
+            return self.remove_locked(&mut state, gvr, namespace, &name, Some(object));
         }
 
         let stored = StoredObject {
@@ -558,12 +797,7 @@ impl ObjectTracker {
             metadata: new_meta,
         };
 
-        let mut objects = self.objects.write().expect("lock poisoned");
-        objects
-            .get_mut(gvr)
-            .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
-            .and_then(|ns_objects| ns_objects.insert(name.clone(), stored))
-            .ok_or_else(|| gvr.not_found_error(namespace, &name))?;
+        state.replace_object(gvr, namespace, &name, stored)?;
 
         debug!("Updated object: {}/{}", namespace, name);
         Ok(object)
@@ -576,7 +810,7 @@ impl ObjectTracker {
     /// it again before returning, without waiting for other finalizers.
     ///
     /// An object with finalizers is not removed. It is marked as terminating
-    /// (see [`Self::mark_for_deletion`]) and returned, and any dependents it
+    /// (see [`apply_deleting_fields`]) and returned, and any dependents it
     /// still has stay until an update removes its last finalizer.
     ///
     /// Otherwise the object is removed with its dependents (see
@@ -592,12 +826,12 @@ impl ObjectTracker {
     ) -> Result<Value> {
         trace!("Deleting object: {:?} {}/{}", gvr, namespace, name);
 
-        let mut objects = self.objects.write().expect("lock poisoned");
+        let mut state = self.state.write().expect("lock poisoned");
 
         if *gvr == namespaces_gvr() {
-            return self.delete_namespace_locked(&mut objects, name);
+            return self.delete_namespace_locked(&mut state, name);
         }
-        self.delete_locked(&mut objects, gvr, namespace, name, propagation)
+        self.delete_locked(&mut state, gvr, namespace, name, propagation)
     }
 
     /// Deletes one object under the caller's write lock: sets the `orphan`
@@ -606,35 +840,62 @@ impl ObjectTracker {
     /// kube-apiserver's does, because the garbage collector clears it later.
     fn delete_locked(
         &self,
-        objects: &mut ObjectStorage,
+        state: &mut TrackerState,
         gvr: &GVR,
         namespace: &str,
         name: &str,
         propagation: DeletePropagation,
     ) -> Result<Value> {
-        let stored = objects
-            .get_mut(gvr)
-            .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
-            .and_then(|ns_objects| ns_objects.get_mut(name))
-            .ok_or_else(|| gvr.not_found_error(namespace, name))?;
+        let (orphan, has_other_finalizers, carried_orphan) = {
+            let stored = state
+                .get(gvr, namespace, name)
+                .ok_or_else(|| gvr.not_found_error(namespace, name))?;
+            let orphan = should_orphan(propagation, gvr, &stored.metadata);
+            let has_other_finalizers = stored
+                .metadata
+                .finalizers
+                .iter()
+                .flatten()
+                .any(|f| f != ORPHAN_FINALIZER);
+            let carried_orphan = has_orphan_finalizer(&stored.metadata);
+            (orphan, has_other_finalizers, carried_orphan)
+        };
 
-        let orphan = should_orphan(propagation, gvr, &stored.metadata);
-        self.set_orphan_finalizer(stored, orphan)?;
-
-        if stored
-            .metadata
-            .finalizers
-            .as_ref()
-            .is_none_or(Vec::is_empty)
-        {
-            return self.remove_locked(objects, gvr, namespace, name);
+        if !orphan && !has_other_finalizers {
+            let final_data = if carried_orphan {
+                let stored = state
+                    .get(gvr, namespace, name)
+                    .ok_or_else(|| gvr.not_found_error(namespace, name))?;
+                let mut meta = stored.metadata.clone();
+                let mut data = stored.data.clone();
+                apply_orphan_finalizer(&mut meta, false);
+                meta.resource_version = Some(state.next_resource_version());
+                data["metadata"] = serde_json::to_value(&meta)?;
+                Some(data)
+            } else {
+                None
+            };
+            return self.remove_locked(state, gvr, namespace, name, final_data);
         }
 
-        self.mark_for_deletion(stored)?;
+        let mutated = state.mutate_object(gvr, namespace, name, |stored| {
+            let orphan_changed = apply_orphan_finalizer(&mut stored.metadata, orphan);
+            let mark_changed = apply_deleting_fields(&mut stored.metadata);
+            Ok(orphan_changed || mark_changed)
+        })?;
         debug!("Marked object for deletion: {}/{}", namespace, name);
-        let marked = stored.data.clone();
+
+        let marked = match mutated {
+            Some((_, new_data)) => new_data,
+            None => state
+                .get(gvr, namespace, name)
+                .ok_or_else(|| gvr.not_found_error(namespace, name))?
+                .data
+                .clone(),
+        };
+
         if orphan {
-            self.finish_orphaning_locked(objects, gvr, namespace, name)?;
+            self.finish_orphaning_locked(state, gvr, namespace, name)?;
         }
         Ok(marked)
     }
@@ -644,84 +905,51 @@ impl ObjectTracker {
     /// finalizer, and removes the object if that was the last finalizer.
     fn finish_orphaning_locked(
         &self,
-        objects: &mut ObjectStorage,
+        state: &mut TrackerState,
         gvr: &GVR,
         namespace: &str,
         name: &str,
     ) -> Result<()> {
-        let uid = objects
-            .get(gvr)
-            .and_then(|gvr_objects| gvr_objects.get(namespace))
-            .and_then(|ns_objects| ns_objects.get(name))
+        let uid = state
+            .get(gvr, namespace, name)
             .ok_or_else(|| gvr.not_found_error(namespace, name))?
             .metadata
             .uid
             .clone();
 
         if let Some(uid) = uid {
-            for (dep_gvr, dep_ns, dep_name) in
-                Self::find_dependents_locked(objects, &uid, namespace)
-            {
-                let dependent = objects
-                    .get_mut(&dep_gvr)
-                    .and_then(|g| g.get_mut(&dep_ns))
-                    .and_then(|n| n.get_mut(&dep_name))
-                    .ok_or_else(|| dep_gvr.not_found_error(&dep_ns, &dep_name))?;
-                self.remove_owner_reference(dependent, &uid)?;
+            for (dep_gvr, dep_ns, dep_name) in state.find_dependents(&uid, namespace) {
+                state.mutate_object(&dep_gvr, &dep_ns, &dep_name, |dependent| {
+                    Ok(strip_owner_reference(&mut dependent.metadata, &uid))
+                })?;
                 debug!("Orphaned dependent: {}/{}", dep_ns, dep_name);
             }
         }
 
         // Fetched after the loop: an object can be its own dependent.
-        let stored = objects
-            .get_mut(gvr)
-            .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
-            .and_then(|ns_objects| ns_objects.get_mut(name))
-            .ok_or_else(|| gvr.not_found_error(namespace, name))?;
-        self.set_orphan_finalizer(stored, false)?;
+        let (mut meta, data) = {
+            let stored = state
+                .get(gvr, namespace, name)
+                .ok_or_else(|| gvr.not_found_error(namespace, name))?;
+            (stored.metadata.clone(), stored.data.clone())
+        };
+        let orphan_removed = apply_orphan_finalizer(&mut meta, false);
 
-        if should_be_deleted(&stored.metadata) {
-            self.remove_locked(objects, gvr, namespace, name)?;
-        }
-        Ok(())
-    }
-
-    /// Adds or removes the `orphan` finalizer. An `orphan` that is already
-    /// present keeps its position.
-    fn set_orphan_finalizer(&self, stored: &mut StoredObject, present: bool) -> Result<()> {
-        if has_orphan_finalizer(&stored.metadata) == present {
-            return Ok(());
-        }
-
-        let finalizers = stored.metadata.finalizers.get_or_insert_default();
-        if present {
-            finalizers.push(ORPHAN_FINALIZER.to_string());
+        if should_be_deleted(&meta) {
+            let final_data = if orphan_removed {
+                let mut data = data;
+                meta.resource_version = Some(state.next_resource_version());
+                data["metadata"] = serde_json::to_value(&meta)?;
+                Some(data)
+            } else {
+                None
+            };
+            self.remove_locked(state, gvr, namespace, name, final_data)?;
         } else {
-            finalizers.retain(|finalizer| finalizer != ORPHAN_FINALIZER);
+            state.mutate_object(gvr, namespace, name, |stored| {
+                Ok(apply_orphan_finalizer(&mut stored.metadata, false))
+            })?;
         }
-        if finalizers.is_empty() {
-            stored.metadata.finalizers = None;
-        }
-        self.commit_metadata(stored)
-    }
-
-    fn remove_owner_reference(&self, stored: &mut StoredObject, owner_uid: &str) -> Result<()> {
-        let remaining: Vec<_> = stored
-            .metadata
-            .owner_references
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|reference| reference.uid != owner_uid)
-            .collect();
-        stored.metadata.owner_references = (!remaining.is_empty()).then_some(remaining);
-        self.commit_metadata(stored)
-    }
-
-    /// Publishes a change to `stored.metadata`: `get` and `list` read `data`.
-    fn commit_metadata(&self, stored: &mut StoredObject) -> Result<()> {
-        stored.metadata.resource_version = Some(self.next_resource_version());
-        stored.data["metadata"] = serde_json::to_value(&stored.metadata)?;
         Ok(())
     }
 
@@ -733,36 +961,30 @@ impl ObjectTracker {
     /// [`Self::remove_namespace_if_finalized_locked`]). The fake does not show
     /// the `kubernetes` entry in `spec.finalizers`; remaining content plays its
     /// part.
-    fn delete_namespace_locked(&self, objects: &mut ObjectStorage, name: &str) -> Result<Value> {
+    fn delete_namespace_locked(&self, state: &mut TrackerState, name: &str) -> Result<Value> {
         let gvr = namespaces_gvr();
-        let stored = objects
-            .get_mut(&gvr)
-            .and_then(|gvr_objects| gvr_objects.get_mut(""))
-            .and_then(|ns_objects| ns_objects.get_mut(name))
-            .ok_or_else(|| gvr.not_found_error("", name))?;
+        let is_terminating = state
+            .get(&gvr, "", name)
+            .ok_or_else(|| gvr.not_found_error("", name))?
+            .metadata
+            .deletion_timestamp
+            .is_some();
 
-        if stored.metadata.deletion_timestamp.is_none() {
-            stored.metadata.deletion_timestamp = Some(Time(jiff::Timestamp::now()));
-            stored.metadata.resource_version = Some(self.next_resource_version());
-            stored.data["metadata"] = serde_json::to_value(&stored.metadata)?;
-            stored.data["status"]["phase"] = Value::from("Terminating");
-            let marked = stored.data.clone();
+        if !is_terminating {
+            let (_, marked) = state
+                .mutate_object(&gvr, "", name, |stored| {
+                    stored.metadata.deletion_timestamp = Some(Time(jiff::Timestamp::now()));
+                    stored.data["status"]["phase"] = Value::from("Terminating");
+                    Ok(true)
+                })?
+                .expect("namespace termination always modifies object");
             debug!("Marked namespace for deletion: {}", name);
 
-            let contents: Vec<(GVR, String)> = objects
-                .iter()
-                .filter_map(|(gvr, namespaces)| namespaces.get(name).map(|objs| (gvr, objs)))
-                .flat_map(|(gvr, objs)| objs.keys().map(move |obj| (gvr.clone(), obj.clone())))
-                .collect();
-            for (obj_gvr, obj_name) in contents {
+            for (obj_gvr, obj_name) in state.namespace_contents(name) {
                 // An earlier cascade may already have removed it.
-                let present = objects
-                    .get(&obj_gvr)
-                    .and_then(|namespaces| namespaces.get(name))
-                    .is_some_and(|objs| objs.contains_key(&obj_name));
-                if present {
+                if state.contains(&obj_gvr, name, &obj_name) {
                     self.delete_locked(
-                        objects,
+                        state,
                         &obj_gvr,
                         name,
                         &obj_name,
@@ -771,81 +993,41 @@ impl ObjectTracker {
                 }
             }
 
-            self.remove_namespace_if_finalized_locked(objects, name)?;
+            self.remove_namespace_if_finalized_locked(state, name)?;
             return Ok(marked);
         }
 
         // While content remains kube-apiserver still sees `spec.finalizers` and
         // returns the Namespace unchanged; after that it falls through to the
         // generic delete.
-        if Self::namespace_has_content_locked(objects, name) {
-            return objects
-                .get(&gvr)
-                .and_then(|gvr_objects| gvr_objects.get(""))
-                .and_then(|ns_objects| ns_objects.get(name))
+        if state.namespace_has_content(name) {
+            return state
+                .get(&gvr, "", name)
                 .map(|stored| stored.data.clone())
                 .ok_or_else(|| gvr.not_found_error("", name));
         }
-        self.delete_locked(objects, &gvr, "", name, DeletePropagation::Unspecified)
-    }
-
-    fn namespace_has_content_locked(objects: &ObjectStorage, namespace: &str) -> bool {
-        objects.values().any(|namespaces| {
-            namespaces
-                .get(namespace)
-                .is_some_and(|objs| !objs.is_empty())
-        })
+        self.delete_locked(state, &gvr, "", name, DeletePropagation::Unspecified)
     }
 
     /// Removes Namespace `name` once it is terminating, has no finalizers and
     /// holds no objects: the namespace controller's last step.
     fn remove_namespace_if_finalized_locked(
         &self,
-        objects: &mut ObjectStorage,
+        state: &mut TrackerState,
         name: &str,
     ) -> Result<()> {
         let gvr = namespaces_gvr();
-        let finalized = objects
-            .get(&gvr)
-            .and_then(|gvr_objects| gvr_objects.get(""))
-            .and_then(|ns_objects| ns_objects.get(name))
+        let finalized = state
+            .get(&gvr, "", name)
             .is_some_and(|stored| should_be_deleted(&stored.metadata));
-        if finalized && !Self::namespace_has_content_locked(objects, name) {
-            self.remove_locked(objects, &gvr, "", name)?;
+        if finalized && !state.namespace_has_content(name) {
+            self.remove_locked(state, &gvr, "", name, None)?;
             debug!("Removed finalized namespace: {}", name);
         }
         Ok(())
     }
 
-    /// Marks `stored` as terminating the way kube-apiserver's `markAsDeleting`
-    /// does: bumps `generation` on the first mark, sets `deletionTimestamp` to
-    /// now unless an earlier one is set, and sets `deletionGracePeriodSeconds`
-    /// to 0. The resource version changes only when the metadata did.
-    fn mark_for_deletion(&self, stored: &mut StoredObject) -> Result<()> {
-        let meta = &mut stored.metadata;
-        let now = jiff::Timestamp::now();
-        let mut changed = false;
-
-        if meta.deletion_timestamp.is_none() && meta.generation.is_some_and(|g| g > 0) {
-            meta.generation = Some(increment_generation(meta.generation));
-            changed = true;
-        }
-        if meta.deletion_timestamp.as_ref().is_none_or(|ts| ts.0 > now) {
-            meta.deletion_timestamp = Some(Time(now));
-            changed = true;
-        }
-        if meta.deletion_grace_period_seconds != Some(0) {
-            meta.deletion_grace_period_seconds = Some(0);
-            changed = true;
-        }
-
-        if changed {
-            self.commit_metadata(stored)?;
-        }
-        Ok(())
-    }
-
-    /// Removes `name` from `objects` and its dependents, under the caller's
+    /// Removes `name` from `state` and its dependents, under the caller's
     /// write lock. A terminating Namespace emptied by the removal is removed
     /// too.
     ///
@@ -858,25 +1040,20 @@ impl ObjectTracker {
     /// unless it carries `orphan`, which orphans them now.
     fn remove_locked(
         &self,
-        objects: &mut ObjectStorage,
+        state: &mut TrackerState,
         gvr: &GVR,
         namespace: &str,
         name: &str,
+        final_data: Option<Value>,
     ) -> Result<Value> {
-        let stored = objects
-            .get_mut(gvr)
-            .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
-            .and_then(|ns_objects| ns_objects.remove(name))
-            .ok_or_else(|| gvr.not_found_error(namespace, name))?;
-
+        let (data, uid) = state.remove_object(gvr, namespace, name, final_data)?;
         debug!("Deleted object: {}/{}", namespace, name);
-        let data = stored.data;
 
         let mut touched_namespaces = BTreeSet::from([namespace.to_string()]);
         let mut visited = HashSet::new();
         let mut pending = Vec::new();
 
-        match stored.metadata.uid {
+        match uid {
             Some(uid) => {
                 visited.insert(uid.clone());
                 pending.push((uid, namespace.to_string()));
@@ -890,13 +1067,9 @@ impl ObjectTracker {
         }
 
         while let Some((uid, owner_ns)) = pending.pop() {
-            let dependents = Self::find_dependents_locked(objects, &uid, &owner_ns);
+            let dependents = state.find_dependents(&uid, &owner_ns);
             for (dep_gvr, dep_ns, dep_name) in dependents {
-                let Some(dep_stored) = objects
-                    .get_mut(&dep_gvr)
-                    .and_then(|g| g.get_mut(&dep_ns))
-                    .and_then(|n| n.get_mut(&dep_name))
-                else {
+                let Some(dep_stored) = state.get(&dep_gvr, &dep_ns, &dep_name) else {
                     continue;
                 };
                 // A dependent with finalizers stays until they are removed, and one
@@ -907,26 +1080,26 @@ impl ObjectTracker {
                     .as_ref()
                     .is_some_and(|f| !f.is_empty())
                 {
-                    if dep_stored.metadata.deletion_timestamp.is_none() {
-                        self.mark_for_deletion(dep_stored)?;
+                    let needs_mark = dep_stored.metadata.deletion_timestamp.is_none();
+                    let has_orphan = has_orphan_finalizer(&dep_stored.metadata);
+                    if needs_mark {
+                        state.mutate_object(&dep_gvr, &dep_ns, &dep_name, |dep| {
+                            Ok(apply_deleting_fields(&mut dep.metadata))
+                        })?;
                         debug!(
                             "Cascade-marked dependent for deletion: {}/{}",
                             dep_ns, dep_name
                         );
-                        if has_orphan_finalizer(&dep_stored.metadata) {
-                            self.finish_orphaning_locked(objects, &dep_gvr, &dep_ns, &dep_name)?;
+                        if has_orphan {
+                            self.finish_orphaning_locked(state, &dep_gvr, &dep_ns, &dep_name)?;
                         }
                     }
                     continue;
                 }
-                if let Some(dep_stored) = objects
-                    .get_mut(&dep_gvr)
-                    .and_then(|g| g.get_mut(&dep_ns))
-                    .and_then(|n| n.remove(&dep_name))
-                {
+                if let Ok((_, dep_uid)) = state.remove_object(&dep_gvr, &dep_ns, &dep_name, None) {
                     debug!("Cascade-deleted dependent: {}/{}", dep_ns, dep_name);
                     touched_namespaces.insert(dep_ns.clone());
-                    if let Some(dep_uid) = dep_stored.metadata.uid {
+                    if let Some(dep_uid) = dep_uid {
                         if visited.insert(dep_uid.clone()) {
                             pending.push((dep_uid, dep_ns));
                         }
@@ -941,79 +1114,31 @@ impl ObjectTracker {
         }
 
         for ns in &touched_namespaces {
-            self.remove_namespace_if_finalized_locked(objects, ns)?;
+            self.remove_namespace_if_finalized_locked(state, ns)?;
         }
 
         Ok(data)
     }
 
-    /// Returns all objects in `objects` that list `owner_uid` in their
-    /// `ownerReferences`, respecting Kubernetes ownership scope rules:
-    ///
-    /// - Cluster-scoped owner (`owner_namespace` is `""`): scans ALL namespace
-    ///   buckets, since cluster-scoped resources can own dependents in any namespace.
-    /// - Namespaced owner: scans ONLY the owner's namespace, since namespaced
-    ///   resources cannot own cluster-scoped resources or resources in other namespaces.
-    fn find_dependents_locked(
-        objects: &ObjectStorage,
-        owner_uid: &str,
-        owner_namespace: &str,
-    ) -> Vec<(GVR, String, String)> {
-        let mut dependents = Vec::new();
-
-        for (gvr, namespaces) in objects {
-            if owner_namespace.is_empty() {
-                for (ns, ns_objects) in namespaces {
-                    for (name, stored) in ns_objects {
-                        if stored
-                            .metadata
-                            .owner_references
-                            .as_ref()
-                            .is_some_and(|refs| refs.iter().any(|r| r.uid == owner_uid))
-                        {
-                            dependents.push((gvr.clone(), ns.clone(), name.clone()));
-                        }
-                    }
-                }
-            } else if let Some(ns_objects) = namespaces.get(owner_namespace) {
-                for (name, stored) in ns_objects {
-                    if stored
-                        .metadata
-                        .owner_references
-                        .as_ref()
-                        .is_some_and(|refs| refs.iter().any(|r| r.uid == owner_uid))
-                    {
-                        dependents.push((gvr.clone(), owner_namespace.to_string(), name.clone()));
-                    }
-                }
-            }
-        }
-
-        dependents
-    }
-
     pub fn list(&self, gvr: &GVR, namespace: Option<&str>) -> Result<Vec<Value>> {
         trace!("Listing objects: {:?} in namespace: {:?}", gvr, namespace);
+        let state = self.state.read().expect("lock poisoned");
+        Ok(state.list(gvr, namespace))
+    }
 
-        let objects = self.objects.read().expect("lock poisoned");
-
-        // If no objects of this type exist, return empty list (matches Kubernetes API behavior)
-        let Some(gvr_objects) = objects.get(gvr) else {
-            return Ok(Vec::new());
-        };
-
-        let result = match namespace {
-            Some(ns) => gvr_objects
-                .get(ns)
-                .map(|objs| objs.values().map(|s| s.data.clone()).collect())
-                .unwrap_or_default(),
-            None => gvr_objects
-                .values()
-                .flat_map(|objs| objs.values().map(|s| s.data.clone()))
-                .collect(),
-        };
-
-        Ok(result)
+    #[allow(dead_code)] // Consumed by follow-up Watch / List RV work
+    pub(crate) fn list_with_version(
+        &self,
+        gvr: &GVR,
+        namespace: Option<&str>,
+    ) -> Result<(Vec<Value>, u64)> {
+        trace!(
+            "Listing objects with version: {:?} in namespace: {:?}",
+            gvr,
+            namespace
+        );
+        let state = self.state.read().expect("lock poisoned");
+        Ok((state.list(gvr, namespace), state.resource_version))
     }
 
     fn extract_metadata(&self, object: &Value) -> Result<ObjectMeta> {
