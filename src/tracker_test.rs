@@ -101,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn test_create_sets_resource_version_1() {
+    fn test_create_sets_initial_resource_version() {
         let tracker = ObjectTracker::default();
         let gvr = GVR::new("", "v1", "pods");
         let gvk = GVK::new("", "v1", "Pod");
@@ -109,7 +109,7 @@ mod tests {
 
         let created = tracker.create(&gvr, &gvk, obj, "default").unwrap();
         assert_eq!(created["metadata"]["name"], "test-pod");
-        assert_eq!(created["metadata"]["resourceVersion"], "1");
+        assert_eq!(created["metadata"]["resourceVersion"], "2");
 
         let retrieved = tracker.get(&gvr, "default", "test-pod").unwrap();
         assert_eq!(retrieved["metadata"]["name"], "test-pod");
@@ -169,16 +169,16 @@ mod tests {
         let gvk = GVK::new("", "v1", "Pod");
         let obj = create_test_object("test-pod", "default");
 
-        tracker.create(&gvr, &gvk, obj, "default").unwrap();
+        let created = tracker.create(&gvr, &gvk, obj, "default").unwrap();
 
         let mut updated_obj = create_test_object("test-pod", "default");
-        updated_obj["metadata"]["resourceVersion"] = json!("1");
+        updated_obj["metadata"]["resourceVersion"] = created["metadata"]["resourceVersion"].clone();
         updated_obj["spec"]["containers"][0]["image"] = json!("nginx:latest");
 
         let updated = tracker
             .update(&gvr, &gvk, updated_obj, "default", false)
             .unwrap();
-        assert_eq!(updated["metadata"]["resourceVersion"], "2");
+        assert_eq!(updated["metadata"]["resourceVersion"], "3");
         assert_eq!(updated["spec"]["containers"][0]["image"], "nginx:latest");
     }
 
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(created["metadata"]["generation"], 1);
 
         let mut updated_obj = create_test_deployment("test-deployment", "default");
-        updated_obj["metadata"]["resourceVersion"] = json!("1");
+        updated_obj["metadata"]["resourceVersion"] = created["metadata"]["resourceVersion"].clone();
         updated_obj["spec"]["replicas"] = json!(2);
 
         let updated = tracker
@@ -278,7 +278,8 @@ mod tests {
         assert_eq!(created["metadata"]["generation"], 1);
 
         let mut status_update = create_test_deployment("test-deployment", "default");
-        status_update["metadata"]["resourceVersion"] = json!("1");
+        status_update["metadata"]["resourceVersion"] =
+            created["metadata"]["resourceVersion"].clone();
         status_update["status"] = json!({"replicas": 1});
 
         let updated = tracker
@@ -298,7 +299,7 @@ mod tests {
 
         // First spec update
         let mut updated_obj = create_test_deployment("test-deployment", "default");
-        updated_obj["metadata"]["resourceVersion"] = json!("1");
+        updated_obj["metadata"]["resourceVersion"] = created["metadata"]["resourceVersion"].clone();
         updated_obj["spec"]["replicas"] = json!(2);
         let updated = tracker
             .update(&gvr, &gvk, updated_obj, "default", false)
@@ -307,7 +308,7 @@ mod tests {
 
         // Second spec update
         let mut updated_obj = create_test_deployment("test-deployment", "default");
-        updated_obj["metadata"]["resourceVersion"] = json!("2");
+        updated_obj["metadata"]["resourceVersion"] = updated["metadata"]["resourceVersion"].clone();
         updated_obj["spec"]["replicas"] = json!(3);
         let updated = tracker
             .update(&gvr, &gvk, updated_obj, "default", false)
@@ -1606,7 +1607,7 @@ mod tests {
 
         let (items, rv) = tracker.list_with_version(&gvr, Some("default")).unwrap();
         assert!(items.is_empty());
-        assert_eq!(rv, 0);
+        assert_eq!(rv, 1);
 
         let mut pod = tracker
             .create(
@@ -1618,13 +1619,13 @@ mod tests {
             .unwrap();
         let (items, rv) = tracker.list_with_version(&gvr, Some("default")).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(rv, 1);
+        assert_eq!(rv, 2);
 
         pod["metadata"]["labels"] = json!({"env": "test"});
         tracker.update(&gvr, &gvk, pod, "default", false).unwrap();
         let (items, rv) = tracker.list_with_version(&gvr, Some("default")).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(rv, 2);
+        assert_eq!(rv, 3);
 
         let mut seeded = create_test_object("pod-2", "default");
         seeded["metadata"]["resourceVersion"] = json!("500");
@@ -1682,12 +1683,12 @@ mod tests {
         let mut pod = create_test_object("held", "default");
         pod["metadata"]["finalizers"] = json!(["example.com/a"]);
         let created = tracker.create(&gvr, &gvk, pod, "default").unwrap();
-        assert_eq!(created["metadata"]["resourceVersion"], "1");
+        assert_eq!(created["metadata"]["resourceVersion"], "2");
 
         let marked = tracker
             .delete(&gvr, "default", "held", DeletePropagation::Orphan)
             .unwrap();
-        assert_eq!(marked["metadata"]["resourceVersion"], "2");
+        assert_eq!(marked["metadata"]["resourceVersion"], "3");
         assert_eq!(
             marked["metadata"]["finalizers"],
             json!(["example.com/a", "orphan"])
@@ -1695,7 +1696,134 @@ mod tests {
         assert!(marked["metadata"]["deletionTimestamp"].is_string());
 
         let stored = tracker.get(&gvr, "default", "held").unwrap();
-        assert_eq!(stored["metadata"]["resourceVersion"], "3");
+        assert_eq!(stored["metadata"]["resourceVersion"], "4");
         assert_eq!(stored["metadata"]["finalizers"], json!(["example.com/a"]));
+    }
+
+    // ============================================================================
+    // Watch Event Log Tests
+    // ============================================================================
+
+    #[test]
+    fn test_events_recorded_for_create_update_delete_and_skip_noop() {
+        use crate::tracker::WatchEventType;
+
+        let tracker = ObjectTracker::default();
+        let gvr = GVR::new("", "v1", "pods");
+        let gvk = GVK::new("", "v1", "Pod");
+
+        let created = tracker
+            .create(
+                &gvr,
+                &gvk,
+                create_test_object("pod-a", "default"),
+                "default",
+            )
+            .unwrap();
+        assert_eq!(created["metadata"]["resourceVersion"], "2");
+
+        // No-op update emits nothing
+        tracker
+            .update(&gvr, &gvk, created.clone(), "default", false)
+            .unwrap();
+
+        // Real update emits Modified with prev_object
+        let mut modified_req = created.clone();
+        modified_req["metadata"]["labels"] = json!({"app": "web"});
+        let updated = tracker
+            .update(&gvr, &gvk, modified_req, "default", false)
+            .unwrap();
+        assert_eq!(updated["metadata"]["resourceVersion"], "3");
+
+        // Delete emits Deleted with incremented RV on the event object
+        tracker
+            .delete(&gvr, "default", "pod-a", DeletePropagation::Unspecified)
+            .unwrap();
+
+        let (events, latest_rv) = tracker.events_since(1);
+        assert_eq!(latest_rv, 4);
+        assert_eq!(events.len(), 3);
+
+        assert_eq!(events[0].event_type, WatchEventType::Added);
+        assert_eq!(events[0].rv, 2);
+        assert!(events[0].prev_object.is_none());
+
+        assert_eq!(events[1].event_type, WatchEventType::Modified);
+        assert_eq!(events[1].rv, 3);
+        assert_eq!(
+            events[1].prev_object.as_ref().unwrap()["metadata"]["resourceVersion"],
+            "2"
+        );
+        assert_eq!(events[1].object["metadata"]["labels"]["app"], "web");
+
+        assert_eq!(events[2].event_type, WatchEventType::Deleted);
+        assert_eq!(events[2].rv, 4);
+        assert_eq!(events[2].object["metadata"]["resourceVersion"], "4");
+
+        // Slicing after RV 2 skips the Added event
+        let (replayed, _) = tracker.events_since(2);
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].rv, 3);
+        assert_eq!(replayed[1].rv, 4);
+    }
+
+    #[test]
+    fn test_events_recorded_for_finalizers_orphan_cascade_and_namespace_deletion() {
+        use crate::tracker::WatchEventType;
+
+        let tracker = ObjectTracker::default();
+        let ns_gvr = GVR::new("", "v1", "namespaces");
+        let pod_gvr = GVR::new("", "v1", "pods");
+        let pod_gvk = GVK::new("", "v1", "Pod");
+
+        create_namespace(&tracker, "team-a", &[]);
+
+        let mut owner = create_test_object("owner", "team-a");
+        owner["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        let owner = tracker.create(&pod_gvr, &pod_gvk, owner, "team-a").unwrap();
+
+        let mut child = create_test_object("child", "team-a");
+        child["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "name": "owner",
+            "uid": owner["metadata"]["uid"]
+        }]);
+        tracker.create(&pod_gvr, &pod_gvk, child, "team-a").unwrap();
+
+        let rv_before_delete = tracker.current_resource_version();
+
+        // Deleting namespace marks namespace Terminating, marks held owner, and deletes child
+        tracker
+            .delete(&ns_gvr, "", "team-a", DeletePropagation::Unspecified)
+            .unwrap();
+
+        let (events, rv_after_ns_delete) = tracker.events_since(rv_before_delete);
+        assert!(events
+            .iter()
+            .any(|e| e.gvr == ns_gvr && e.event_type == WatchEventType::Modified));
+        assert!(events.iter().any(|e| e.gvr == pod_gvr
+            && e.event_type == WatchEventType::Modified
+            && e.object["metadata"]["name"] == "owner"));
+        assert!(events.iter().any(|e| e.gvr == pod_gvr
+            && e.event_type == WatchEventType::Deleted
+            && e.object["metadata"]["name"] == "child"));
+
+        // Removing the last finalizer on owner emits Deleted for owner and then for namespace
+        let mut held = tracker.get(&pod_gvr, "team-a", "owner").unwrap();
+        held["metadata"]["finalizers"] = json!([]);
+        tracker
+            .update(&pod_gvr, &pod_gvk, held, "team-a", false)
+            .unwrap();
+
+        let (final_events, _) = tracker.events_since(rv_after_ns_delete);
+        assert_eq!(final_events.len(), 2);
+        assert_eq!(final_events[0].gvr, pod_gvr);
+        assert_eq!(final_events[0].event_type, WatchEventType::Deleted);
+        assert_eq!(final_events[0].object["metadata"]["name"], "owner");
+        assert_eq!(final_events[0].object["metadata"]["finalizers"], json!([]));
+        assert_eq!(final_events[1].gvr, ns_gvr);
+        assert_eq!(final_events[1].event_type, WatchEventType::Deleted);
+        assert_eq!(final_events[1].object["metadata"]["name"], "team-a");
     }
 }

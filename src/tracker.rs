@@ -203,16 +203,35 @@ fn strip_owner_reference(meta: &mut ObjectMeta, owner_uid: &str) -> bool {
     changed
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchEventType {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WatchLogEntry {
+    pub rv: u64,
+    pub gvr: GVR,
+    pub namespace: String,
+    pub event_type: WatchEventType,
+    pub prev_object: Option<Value>,
+    pub object: Value,
+}
+
 struct TrackerState {
     objects: ObjectStorage,
     resource_version: u64,
+    events: Vec<WatchLogEntry>,
 }
 
 impl TrackerState {
     fn new() -> Self {
         Self {
             objects: HashMap::new(),
-            resource_version: 0,
+            resource_version: 1,
+            events: Vec::new(),
         }
     }
 
@@ -322,13 +341,27 @@ impl TrackerState {
     }
 
     /// Inserts a new (or seeded) object into storage.
+    ///
+    /// When `record_event` is `true` (`create`), records an `Added` watch event
+    /// at the current `resource_version`. Seeding via `add` passes `false`.
     fn insert_object(
         &mut self,
         gvr: &GVR,
         namespace: &str,
         name: &str,
         stored: StoredObject,
+        record_event: bool,
     ) -> Option<StoredObject> {
+        if record_event {
+            self.events.push(WatchLogEntry {
+                rv: self.resource_version,
+                gvr: gvr.clone(),
+                namespace: namespace.to_string(),
+                event_type: WatchEventType::Added,
+                prev_object: None,
+                object: stored.data.clone(),
+            });
+        }
         self.objects
             .entry(gvr.clone())
             .or_default()
@@ -337,7 +370,8 @@ impl TrackerState {
             .insert(name.to_string(), stored)
     }
 
-    /// Replaces an existing object in storage, returning the previous entry.
+    /// Replaces an existing object in storage, recording a `Modified` watch
+    /// event and returning the previous entry.
     fn replace_object(
         &mut self,
         gvr: &GVR,
@@ -345,19 +379,30 @@ impl TrackerState {
         name: &str,
         stored: StoredObject,
     ) -> Result<StoredObject> {
-        self.objects
+        let new_data = stored.data.clone();
+        let prev = self
+            .objects
             .get_mut(gvr)
             .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
             .and_then(|ns_objects| ns_objects.insert(name.to_string(), stored))
-            .ok_or_else(|| gvr.not_found_error(namespace, name))
+            .ok_or_else(|| gvr.not_found_error(namespace, name))?;
+        self.events.push(WatchLogEntry {
+            rv: self.resource_version,
+            gvr: gvr.clone(),
+            namespace: namespace.to_string(),
+            event_type: WatchEventType::Modified,
+            prev_object: Some(prev.data.clone()),
+            object: new_data,
+        });
+        Ok(prev)
     }
 
     /// Mutates an existing object in place via `mutate`.
     ///
     /// Returns `Ok(None)` when `mutate` reports no change, leaving
     /// `resource_version` untouched. When `mutate` returns `Ok(true)`, bumps
-    /// `resource_version`, syncs `stored.data["metadata"]`, and returns
-    /// `Ok(Some((prev_data, new_data)))`.
+    /// `resource_version`, syncs `stored.data["metadata"]`, records a
+    /// `Modified` watch event, and returns `Ok(Some((prev_data, new_data)))`.
     fn mutate_object<F>(
         &mut self,
         gvr: &GVR,
@@ -381,14 +426,26 @@ impl TrackerState {
         self.resource_version += 1;
         stored.metadata.resource_version = Some(self.resource_version.to_string());
         stored.data["metadata"] = serde_json::to_value(&stored.metadata)?;
-        Ok(Some((prev, stored.data.clone())))
+        let new_data = stored.data.clone();
+        self.events.push(WatchLogEntry {
+            rv: self.resource_version,
+            gvr: gvr.clone(),
+            namespace: namespace.to_string(),
+            event_type: WatchEventType::Modified,
+            prev_object: Some(prev.clone()),
+            object: new_data.clone(),
+        });
+        Ok(Some((prev, new_data)))
     }
 
-    /// Removes an existing object from storage.
+    /// Removes an existing object from storage and records a `Deleted` watch
+    /// event.
     ///
     /// When `final_data` is `Some` (for example after clearing the last
-    /// finalizer), that value is returned instead of the stale pre-removal
-    /// stored copy.
+    /// finalizer), the caller already allocated `self.resource_version` and
+    /// stamped `final_data`, so that value is both returned and recorded at the
+    /// current revision. When `final_data` is `None`, the revision advances for
+    /// the watch event while the pre-removal object is returned to the caller.
     fn remove_object(
         &mut self,
         gvr: &GVR,
@@ -402,13 +459,34 @@ impl TrackerState {
             .and_then(|gvr_objects| gvr_objects.get_mut(namespace))
             .and_then(|ns_objects| ns_objects.remove(name))
             .ok_or_else(|| gvr.not_found_error(namespace, name))?;
-        let data = final_data.unwrap_or(stored.data);
+        let (data, event_obj) = match final_data {
+            Some(data) => {
+                let event_obj = data.clone();
+                (data, event_obj)
+            }
+            None => {
+                self.resource_version += 1;
+                let mut event_obj = stored.data.clone();
+                event_obj["metadata"]["resourceVersion"] =
+                    Value::from(self.resource_version.to_string());
+                (stored.data, event_obj)
+            }
+        };
+        self.events.push(WatchLogEntry {
+            rv: self.resource_version,
+            gvr: gvr.clone(),
+            namespace: namespace.to_string(),
+            event_type: WatchEventType::Deleted,
+            prev_object: None,
+            object: event_obj,
+        });
         Ok((data, stored.metadata.uid))
     }
 }
 
 pub struct ObjectTracker {
     state: Arc<RwLock<TrackerState>>,
+    rev_tx: tokio::sync::watch::Sender<u64>,
     with_status_subresource: Arc<RwLock<std::collections::HashSet<GVK>>>,
     with_scale_subresource: Arc<RwLock<HashMap<GVK, ScaleSubresource>>>,
     registry: Arc<ResourceRegistry>,
@@ -416,12 +494,25 @@ pub struct ObjectTracker {
 
 impl ObjectTracker {
     pub fn new(registry: Arc<ResourceRegistry>) -> Self {
+        let (rev_tx, _) = tokio::sync::watch::channel(1);
         Self {
             state: Arc::new(RwLock::new(TrackerState::new())),
+            rev_tx,
             with_status_subresource: Arc::new(RwLock::new(std::collections::HashSet::new())),
             with_scale_subresource: Arc::new(RwLock::new(HashMap::new())),
             registry,
         }
+    }
+
+    fn notify_revision(&self, rv: u64) {
+        self.rev_tx.send_if_modified(|current| {
+            if rv > *current {
+                *current = rv;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn add_status_subresource(&self, gvk: GVK) {
@@ -536,7 +627,10 @@ impl ObjectTracker {
             metadata: meta,
         };
 
-        state.insert_object(gvr, namespace, &name, stored);
+        state.insert_object(gvr, namespace, &name, stored, false);
+        let latest_rv = state.resource_version;
+        drop(state);
+        self.notify_revision(latest_rv);
         debug!("Added object: {}/{}", namespace, name);
 
         Ok(object)
@@ -631,7 +725,10 @@ impl ObjectTracker {
             metadata: meta,
         };
 
-        state.insert_object(gvr, namespace, &name, stored);
+        state.insert_object(gvr, namespace, &name, stored, true);
+        let latest_rv = state.resource_version;
+        drop(state);
+        self.notify_revision(latest_rv);
         debug!("Created object: {}/{}", namespace, name);
 
         Ok(object)
@@ -789,7 +886,11 @@ impl ObjectTracker {
         if should_be_deleted(&new_meta)
             && !(*gvr == namespaces_gvr() && state.namespace_has_content(&name))
         {
-            return self.remove_locked(&mut state, gvr, namespace, &name, Some(object));
+            let result = self.remove_locked(&mut state, gvr, namespace, &name, Some(object));
+            let latest_rv = state.resource_version;
+            drop(state);
+            self.notify_revision(latest_rv);
+            return result;
         }
 
         let stored = StoredObject {
@@ -799,6 +900,9 @@ impl ObjectTracker {
         };
 
         state.replace_object(gvr, namespace, &name, stored)?;
+        let latest_rv = state.resource_version;
+        drop(state);
+        self.notify_revision(latest_rv);
 
         debug!("Updated object: {}/{}", namespace, name);
         Ok(object)
@@ -829,10 +933,15 @@ impl ObjectTracker {
 
         let mut state = self.state.write().expect("lock poisoned");
 
-        if *gvr == namespaces_gvr() {
-            return self.delete_namespace_locked(&mut state, name);
-        }
-        self.delete_locked(&mut state, gvr, namespace, name, propagation)
+        let result = if *gvr == namespaces_gvr() {
+            self.delete_namespace_locked(&mut state, name)
+        } else {
+            self.delete_locked(&mut state, gvr, namespace, name, propagation)
+        };
+        let latest_rv = state.resource_version;
+        drop(state);
+        self.notify_revision(latest_rv);
+        result
     }
 
     /// Deletes one object under the caller's write lock: sets the `orphan`
@@ -1127,7 +1236,6 @@ impl ObjectTracker {
         Ok(state.list(gvr, namespace))
     }
 
-    #[allow(dead_code)] // Consumed by follow-up Watch / List RV work
     pub(crate) fn list_with_version(
         &self,
         gvr: &GVR,
@@ -1140,6 +1248,20 @@ impl ObjectTracker {
         );
         let state = self.state.read().expect("lock poisoned");
         Ok((state.list(gvr, namespace), state.resource_version))
+    }
+
+    pub(crate) fn current_resource_version(&self) -> u64 {
+        self.state.read().expect("lock poisoned").resource_version
+    }
+
+    pub(crate) fn subscribe_revisions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.rev_tx.subscribe()
+    }
+
+    pub(crate) fn events_since(&self, after_rv: u64) -> (Vec<WatchLogEntry>, u64) {
+        let state = self.state.read().expect("lock poisoned");
+        let start = state.events.partition_point(|e| e.rv <= after_rv);
+        (state.events[start..].to_vec(), state.resource_version)
     }
 
     fn extract_metadata(&self, object: &Value) -> Result<ObjectMeta> {
