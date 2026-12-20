@@ -42,6 +42,7 @@ mod scale;
 mod tracker;
 mod utils;
 pub mod validator;
+mod watch;
 
 #[cfg(test)]
 mod builder_test;
@@ -61,6 +62,8 @@ mod scale_test;
 mod tracker_test;
 #[cfg(test)]
 mod utils_test;
+#[cfg(test)]
+mod watch_test;
 
 pub use builder::ClientBuilder;
 pub use error::{Error, Result};

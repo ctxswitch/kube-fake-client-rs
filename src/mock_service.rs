@@ -10,16 +10,21 @@ use crate::label_selector;
 use crate::managed_fields::apply_field_ownership;
 use crate::scale;
 use crate::tracker::{DeletePropagation, GVK, GVR};
+use crate::watch::{self, WatchQuery, WatchStreamConfig};
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt};
 use http::{Request, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 use kube::api::{ListParams, PatchParams, PostParams};
 use kube::client::Body as KubeBody;
+use kube::core::SelectorExt;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::task::{Context, Poll};
 use tower::Service;
+
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
 
 /// Content type constants
 const CONTENT_TYPE_JSON: &str = "application/json";
@@ -217,6 +222,15 @@ impl MockService {
         Ok(())
     }
 
+    /// Decode an `application/x-www-form-urlencoded` query parameter value
+    /// (converting `+` to space before percent-decoding so `%2B` decodes to `+`).
+    pub(crate) fn decode_query_value(value: &str) -> String {
+        let with_spaces = value.replace('+', " ");
+        urlencoding::decode(&with_spaces)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or(with_spaces)
+    }
+
     /// Parse query parameters from URL and create `PatchParams`
     ///
     /// Extracts `fieldManager` and `force` from URL query string. All other
@@ -227,12 +241,11 @@ impl MockService {
         if let Some(query_str) = query {
             for pair in query_str.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
-                    let decoded_value =
-                        urlencoding::decode(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                    let decoded_value = Self::decode_query_value(value);
 
                     match key {
                         "fieldManager" => {
-                            params.field_manager = Some(decoded_value.to_string());
+                            params.field_manager = Some(decoded_value);
                         }
                         "force" => {
                             params.force = decoded_value == "true";
@@ -256,21 +269,18 @@ impl MockService {
         if let Some(query_str) = query {
             for pair in query_str.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
-                    let decoded_value =
-                        urlencoding::decode(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                    let decoded_value = Self::decode_query_value(value);
 
                     match key {
-                        "labelSelector" => params.label_selector = Some(decoded_value.to_string()),
-                        "fieldSelector" => params.field_selector = Some(decoded_value.to_string()),
+                        "labelSelector" => params.label_selector = Some(decoded_value),
+                        "fieldSelector" => params.field_selector = Some(decoded_value),
                         "limit" => {
                             if let Ok(limit_val) = decoded_value.parse::<u32>() {
                                 params.limit = Some(limit_val);
                             }
                         }
-                        "continue" => params.continue_token = Some(decoded_value.to_string()),
-                        "resourceVersion" => {
-                            params.resource_version = Some(decoded_value.to_string())
-                        }
+                        "continue" => params.continue_token = Some(decoded_value),
+                        "resourceVersion" => params.resource_version = Some(decoded_value),
                         _ => {} // Ignore unknown parameters
                     }
                 }
@@ -291,12 +301,11 @@ impl MockService {
         if let Some(query_str) = query {
             for pair in query_str.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
-                    let decoded_value =
-                        urlencoding::decode(value).unwrap_or(std::borrow::Cow::Borrowed(value));
+                    let decoded_value = Self::decode_query_value(value);
 
                     match key {
                         "propagationPolicy" => {
-                            propagation_policy = Some(decoded_value.to_string());
+                            propagation_policy = Some(decoded_value);
                         }
                         "orphanDependents" => {
                             orphan_dependents = Some(decoded_value == "true");
@@ -310,14 +319,15 @@ impl MockService {
         (propagation_policy, orphan_dependents)
     }
 
-    /// Check if object matches label selector
-    fn matches_label_selector(obj: &Value, selector: &str) -> bool {
-        let labels_obj = obj
+    /// Check if object matches a pre-parsed label selector
+    pub(crate) fn matches_parsed_label_selector(
+        obj: &Value,
+        selector: &kube::core::Selector,
+    ) -> bool {
+        let labels: BTreeMap<String, String> = obj
             .get("metadata")
             .and_then(|m| m.get("labels"))
-            .and_then(|l| l.as_object());
-
-        let labels: BTreeMap<String, String> = labels_obj
+            .and_then(|l| l.as_object())
             .map(|obj| {
                 obj.iter()
                     .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
@@ -325,24 +335,41 @@ impl MockService {
             })
             .unwrap_or_default();
 
-        label_selector::matches_label_selector(&labels, selector).unwrap_or(false)
+        selector.matches(&labels)
+    }
+
+    /// Check if object matches label selector
+    fn matches_label_selector(obj: &Value, selector: &str) -> bool {
+        label_selector::parse_label_selector(selector)
+            .is_ok_and(|parsed| Self::matches_parsed_label_selector(obj, &parsed))
     }
 
     /// Check if object matches field selector (uses pre-registered fields)
-    fn matches_field_selector(obj: &Value, selector: &str) -> bool {
+    pub(crate) fn matches_field_selector(obj: &Value, selector: &str) -> bool {
         let kind = obj.get("kind").and_then(|k| k.as_str()).unwrap_or("");
 
         for requirement in selector.split(',') {
             let requirement = requirement.trim();
-            if let Some((field, expected_value)) = requirement.split_once('=') {
-                let field = field.trim_end_matches('=');
-                let expected_value = expected_value.trim();
+            if requirement.is_empty() {
+                continue;
+            }
+            let (field, expected_value, negated) =
+                if let Some((f, v)) = requirement.split_once("!=") {
+                    (f.trim(), v.trim(), true)
+                } else if let Some((f, v)) = requirement.split_once("==") {
+                    (f.trim(), v.trim(), false)
+                } else if let Some((f, v)) = requirement.split_once('=') {
+                    (f.trim(), v.trim(), false)
+                } else {
+                    continue;
+                };
 
-                let values = extract_preregistered_field_value(obj, field, kind);
-
-                if !values.is_some_and(|v| v.iter().any(|val| val == expected_value)) {
-                    return false;
-                }
+            let Some(values) = extract_preregistered_field_value(obj, field, kind) else {
+                return false;
+            };
+            let matched = values.iter().any(|val| val == expected_value);
+            if matched == negated {
+                return false;
             }
         }
         true
@@ -531,7 +558,7 @@ impl MockService {
         gvr: &GVR,
         namespace: Option<&str>,
         params: &ListParams,
-    ) -> std::result::Result<Vec<Value>, Error> {
+    ) -> std::result::Result<(Vec<Value>, u64), Error> {
         if let Some(ref interceptors) = self.client.interceptors {
             if let Some(ref list_interceptor) = interceptors.list {
                 let ctx = interceptor::ListContext {
@@ -540,19 +567,21 @@ impl MockService {
                     params,
                 };
                 return match list_interceptor(ctx) {
-                    Ok(Some(result)) => Ok(result),
-                    Ok(None) => self.client.tracker().list(gvr, namespace),
+                    Ok(Some(result)) => {
+                        Ok((result, self.client.tracker().current_resource_version()))
+                    }
+                    Ok(None) => self.client.tracker().list_with_version(gvr, namespace),
                     Err(e) => Err(e),
                 };
             }
         }
-        self.client.tracker().list(gvr, namespace)
+        self.client.tracker().list_with_version(gvr, namespace)
     }
 
     async fn handle_request(
         &self,
         req: Request<KubeBody>,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let query = req.uri().query().map(|s| s.to_string());
@@ -645,7 +674,7 @@ impl MockService {
         body: &Bytes,
         content_type: Option<&str>,
         query: Option<&str>,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let tracker = self.client.tracker();
         let Some(scale) = tracker.scale_subresource(gvk) else {
             return Self::subresource_not_found_response(parsed, "scale");
@@ -759,7 +788,7 @@ impl MockService {
         &self,
         parsed: ParsedPath,
         query: Option<&str>,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let is_status = parsed.subresource.as_deref() == Some("status");
         let namespace = Self::extract_namespace(&parsed);
         let kind = handle_error!(self.resource_to_kind(
@@ -788,12 +817,33 @@ impl MockService {
                 self.execute_get_with_interceptor(&gvr, &namespace, &name, is_status)
             );
             Self::success_response(obj)
+        } else if watch::is_watch_request(query) {
+            // WATCH objects
+            handle_error!(self.client.validate_verb(&gvk, "watch"));
+
+            let watch_query = match WatchQuery::parse(query) {
+                Ok(q) => q,
+                Err(msg) => return Self::bad_request_response(&msg),
+            };
+
+            let body = handle_error!(watch::build_watch_body(WatchStreamConfig {
+                tracker: self.client.tracker().clone(),
+                gvr,
+                namespace: parsed.namespace,
+                query: watch_query,
+            }));
+
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", CONTENT_TYPE_JSON)
+                .body(body)
+                .expect("Failed to build response"))
         } else {
             // LIST objects
             handle_error!(self.client.validate_verb(&gvk, "list"));
 
             let list_params = Self::parse_list_params(query);
-            let mut objects = handle_error!(self.execute_list_with_interceptor(
+            let (mut objects, rv) = handle_error!(self.execute_list_with_interceptor(
                 &gvr,
                 parsed.namespace.as_deref(),
                 &list_params
@@ -816,7 +866,7 @@ impl MockService {
             let list = serde_json::json!({
                 "kind": format!("{kind}List"),
                 "apiVersion": Self::build_api_version(&parsed.group, &parsed.version),
-                "metadata": { "resourceVersion": "1" },
+                "metadata": { "resourceVersion": rv.to_string() },
                 "items": objects
             });
 
@@ -828,7 +878,7 @@ impl MockService {
         &self,
         parsed: ParsedPath,
         body: Bytes,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let namespace = Self::extract_namespace(&parsed);
 
         let mut obj: Value = serde_json::from_slice(&body)?;
@@ -887,7 +937,7 @@ impl MockService {
         &self,
         parsed: ParsedPath,
         body: Bytes,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let is_status = parsed.subresource.as_deref() == Some("status");
         let namespace = Self::extract_namespace(&parsed);
         let name = parsed.name.as_ref().ok_or("Name required for PUT")?;
@@ -981,7 +1031,7 @@ impl MockService {
         body: Bytes,
         content_type: Option<&str>,
         query: Option<&str>,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let is_status = parsed.subresource.as_deref() == Some("status");
         let namespace = Self::extract_namespace(&parsed);
         let name = parsed.name.ok_or("Name required for PATCH")?;
@@ -1121,7 +1171,7 @@ impl MockService {
         parsed: ParsedPath,
         query: Option<&str>,
         body: Bytes,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let namespace = Self::extract_namespace(&parsed);
 
         let gvr = GVR::new(
@@ -1285,7 +1335,7 @@ impl MockService {
     /// Convert crate::Error to proper HTTP response matching Kubernetes API format
     fn error_to_response(
         err: Error,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let kube_err = err.into_kube_err();
 
         if let kube::Error::Api(error_response) = kube_err {
@@ -1313,17 +1363,42 @@ impl MockService {
             Ok(Response::builder()
                 .status(status_code)
                 .header("Content-Type", CONTENT_TYPE_JSON)
-                .body(Full::new(Bytes::from(body.to_string())))
+                .body(Self::full_body(Bytes::from(body.to_string())))
                 .expect("Failed to build response"))
         } else {
             Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, &kube_err.to_string())
         }
     }
 
+    fn full_body(bytes: Bytes) -> ResponseBody {
+        Full::new(bytes)
+            .map_err(|never| match never {})
+            .boxed_unsync()
+    }
+
+    fn bad_request_response(
+        message: &str,
+    ) -> std::result::Result<Response<ResponseBody>, BoxError> {
+        let body = serde_json::json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "message": message,
+            "reason": "BadRequest",
+            "code": 400
+        });
+
+        Ok(Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("Content-Type", CONTENT_TYPE_JSON)
+            .body(Self::full_body(Bytes::from(body.to_string())))
+            .expect("Failed to build response"))
+    }
+
     fn error_response(
         status: StatusCode,
         message: &str,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let body = serde_json::json!({
             "kind": "Status",
             "apiVersion": "v1",
@@ -1335,7 +1410,7 @@ impl MockService {
         Ok(Response::builder()
             .status(status)
             .header("Content-Type", CONTENT_TYPE_JSON)
-            .body(Full::new(Bytes::from(body.to_string())))
+            .body(Self::full_body(Bytes::from(body.to_string())))
             .expect("Failed to build response"))
     }
 
@@ -1343,7 +1418,7 @@ impl MockService {
     fn subresource_not_found_response(
         parsed: &ParsedPath,
         subresource: &str,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let resource = &parsed.resource;
         let name = parsed.name.as_deref().unwrap_or_default();
         let body = serde_json::json!({
@@ -1360,13 +1435,13 @@ impl MockService {
         Ok(Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header("Content-Type", CONTENT_TYPE_JSON)
-            .body(Full::new(Bytes::from(body.to_string())))
+            .body(Self::full_body(Bytes::from(body.to_string())))
             .expect("Failed to build response"))
     }
 
     /// 405 `Status` for an unsupported method on a subresource the kind has.
     fn method_not_allowed_response(
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let body = serde_json::json!({
             "kind": "Status",
             "apiVersion": "v1",
@@ -1379,13 +1454,13 @@ impl MockService {
         Ok(Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .header("Content-Type", CONTENT_TYPE_JSON)
-            .body(Full::new(Bytes::from(body.to_string())))
+            .body(Self::full_body(Bytes::from(body.to_string())))
             .expect("Failed to build response"))
     }
 
     /// 404 `Status` for a path that is not an API resource path.
     fn path_not_found_response(
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         let body = serde_json::json!({
             "kind": "Status",
             "apiVersion": "v1",
@@ -1398,30 +1473,30 @@ impl MockService {
         Ok(Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header("Content-Type", CONTENT_TYPE_JSON)
-            .body(Full::new(Bytes::from(body.to_string())))
+            .body(Self::full_body(Bytes::from(body.to_string())))
             .expect("Failed to build response"))
     }
 
     fn success_response(
         data: Value,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         Self::success_response_with_status(data, StatusCode::OK)
     }
 
     fn success_response_with_status(
         data: Value,
         status: StatusCode,
-    ) -> std::result::Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<Response<ResponseBody>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Response::builder()
             .status(status)
             .header("Content-Type", CONTENT_TYPE_JSON)
-            .body(Full::new(Bytes::from(data.to_string())))
+            .body(Self::full_body(Bytes::from(data.to_string())))
             .expect("Failed to build response"))
     }
 }
 
 impl Service<Request<KubeBody>> for MockService {
-    type Response = Response<Full<Bytes>>;
+    type Response = Response<ResponseBody>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
     type Future = BoxFuture<'static, std::result::Result<Self::Response, Self::Error>>;
 

@@ -16,7 +16,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(created.metadata.name, Some("test-pod".to_string()));
-        assert_eq!(created.metadata.resource_version, Some("1".to_string()));
+        assert_eq!(created.metadata.resource_version, Some("2".to_string()));
 
         let retrieved: Pod = client.get("default", "test-pod").unwrap();
         assert_eq!(retrieved.metadata.name, Some("test-pod".to_string()));
@@ -94,7 +94,7 @@ mod tests {
         let created = client
             .create("default", &pod, &PostParams::default())
             .unwrap();
-        assert_eq!(created.metadata.resource_version, Some("1".to_string()));
+        assert_eq!(created.metadata.resource_version, Some("2".to_string()));
 
         // Get two copies of the same pod
         let mut pod1: Pod = client.get("default", "test-pod").unwrap();
@@ -110,9 +110,9 @@ mod tests {
         let updated1 = client
             .update("default", &pod1, &PostParams::default())
             .unwrap();
-        assert_eq!(updated1.metadata.resource_version, Some("2".to_string()));
+        assert_eq!(updated1.metadata.resource_version, Some("3".to_string()));
 
-        // Try to update pod2 (still has RV=1) - should fail with conflict
+        // Try to update pod2 (still has RV=2) - should fail with conflict
         pod2.metadata.labels = Some(
             [("test".to_string(), "value2".to_string())]
                 .iter()
@@ -138,13 +138,13 @@ mod tests {
         pod.metadata.name = Some("test-pod".to_string());
         pod.metadata.namespace = Some("default".to_string());
 
-        // Create: RV should be 1
+        // Create: RV should be 2 (initial revision is 1)
         let created = client
             .create("default", &pod, &PostParams::default())
             .unwrap();
-        assert_eq!(created.metadata.resource_version, Some("1".to_string()));
+        assert_eq!(created.metadata.resource_version, Some("2".to_string()));
 
-        // Update 1: RV should be 2
+        // Update 1: RV should be 3
         let mut updated = created.clone();
         updated.metadata.labels = Some(
             [("v".to_string(), "1".to_string())]
@@ -155,9 +155,9 @@ mod tests {
         let updated = client
             .update("default", &updated, &PostParams::default())
             .unwrap();
-        assert_eq!(updated.metadata.resource_version, Some("2".to_string()));
+        assert_eq!(updated.metadata.resource_version, Some("3".to_string()));
 
-        // Update 2: RV should be 3
+        // Update 2: RV should be 4
         let mut updated = updated.clone();
         updated.metadata.labels = Some(
             [("v".to_string(), "2".to_string())]
@@ -168,7 +168,7 @@ mod tests {
         let updated = client
             .update("default", &updated, &PostParams::default())
             .unwrap();
-        assert_eq!(updated.metadata.resource_version, Some("3".to_string()));
+        assert_eq!(updated.metadata.resource_version, Some("4".to_string()));
     }
 
     #[test]
