@@ -3134,16 +3134,108 @@ mod tests {
         .expect("apply b with an unchanged value should not conflict");
 
         let fetched = cms.get("ssa-same-value").await.unwrap();
-        let managers: Vec<String> = fetched
-            .metadata
-            .managed_fields
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|e| e.manager)
-            .collect();
-        assert!(
-            managers.contains(&"a".to_string()) && managers.contains(&"b".to_string()),
-            "both managers should own data.x: {managers:?}"
+        let entries = fetched.metadata.managed_fields.unwrap_or_default();
+        for manager in ["a", "b"] {
+            let entry = entries
+                .iter()
+                .find(|e| e.manager.as_deref() == Some(manager))
+                .unwrap_or_else(|| panic!("{manager} should have a managedFields entry"));
+            let fields = &entry.fields_v1.as_ref().expect("fieldsV1 should be set").0;
+            assert!(
+                fields["f:data"]["f:x"].is_object(),
+                "{manager} should own data.x: {fields}"
+            );
+        }
+    }
+
+    /// A main-resource apply with a stale status, on a kind with a status
+    /// subresource, does not conflict with the status another manager applied.
+    #[tokio::test]
+    async fn ssa_main_apply_ignores_status_owned_by_other_manager() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, "default");
+
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("ssa-stale-status".to_string());
+        pods.create(&PostParams::default(), &pod).await.unwrap();
+
+        pods.patch_status(
+            "ssa-stale-status",
+            &PatchParams::apply("status-mgr"),
+            &Patch::Apply(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "ssa-stale-status" },
+                "status": { "phase": "Running" }
+            })),
+        )
+        .await
+        .expect("status apply");
+
+        let applied = pods
+            .patch(
+                "ssa-stale-status",
+                &PatchParams::apply("main-mgr"),
+                &Patch::Apply(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": "ssa-stale-status", "labels": { "app": "web" } },
+                    "status": { "phase": "Failed" }
+                })),
+            )
+            .await
+            .expect("a stale status in a main apply should not conflict");
+
+        assert_eq!(
+            applied.status.and_then(|s| s.phase).as_deref(),
+            Some("Running"),
+            "the stored status should be kept"
+        );
+    }
+
+    /// A status apply with a changed spec, on a kind with a status subresource,
+    /// does not conflict with the spec another manager owns.
+    #[tokio::test]
+    async fn ssa_status_apply_ignores_spec_owned_by_other_manager() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, "default");
+
+        pods.patch(
+            "ssa-status-spec",
+            &PatchParams::apply("spec-mgr"),
+            &Patch::Apply(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "ssa-status-spec" },
+                "spec": { "containers": [{ "name": "nginx", "image": "nginx:1" }] }
+            })),
+        )
+        .await
+        .expect("spec apply");
+
+        let applied = pods
+            .patch_status(
+                "ssa-status-spec",
+                &PatchParams::apply("status-mgr"),
+                &Patch::Apply(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": "ssa-status-spec" },
+                    "spec": { "containers": [{ "name": "nginx", "image": "nginx:2" }] },
+                    "status": { "phase": "Running" }
+                })),
+            )
+            .await
+            .expect("a changed spec in a status apply should not conflict");
+
+        assert_eq!(
+            applied.spec.unwrap().containers[0].image.as_deref(),
+            Some("nginx:1"),
+            "the stored spec should be kept"
+        );
+        assert_eq!(
+            applied.status.and_then(|s| s.phase).as_deref(),
+            Some("Running")
         );
     }
 
