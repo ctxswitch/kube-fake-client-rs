@@ -100,6 +100,27 @@ pub(crate) fn apply_field_ownership(
     Ok(())
 }
 
+/// Returns the part of an apply `patch` that the target stores, so that fields
+/// the server discards take no part in conflicts or ownership. A status apply
+/// keeps only `status`. A main-resource apply drops `status` when the kind has a
+/// status subresource, as the tracker copies the stored status over it.
+pub(crate) fn scope_apply_patch(
+    patch: &Value,
+    is_status: bool,
+    has_status_subresource: bool,
+) -> Value {
+    let Some(obj) = patch.as_object() else {
+        return patch.clone();
+    };
+    let mut scoped = obj.clone();
+    if is_status {
+        scoped.retain(|key, _| key == "status");
+    } else if has_status_subresource {
+        scoped.remove("status");
+    }
+    Value::Object(scoped)
+}
+
 /// Returns the part of `patch` whose values differ from `live`: leaves that are
 /// new or changed, and whole subtrees that `live` does not have as objects.
 fn changed_fields(patch: &Value, live: &Value) -> Value {
@@ -121,7 +142,8 @@ fn changed_map(patch: &Map<String, Value>, live: &Value) -> Map<String, Value> {
                 }
             }
             _ => {
-                if live_value != Some(patch_value) {
+                // A missing key reads as null, so merging null onto it changes nothing.
+                if live_value.unwrap_or(&Value::Null) != patch_value {
                     changed.insert(key.clone(), patch_value.clone());
                 }
             }
