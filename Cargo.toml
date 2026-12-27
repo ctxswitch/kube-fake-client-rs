@@ -72,7 +72,7 @@ bytes = "1.11"
 futures = "0.3"
 tokio = { version = "1.49", features = ["sync", "time"] }
 urlencoding = "2.1"
-jsonschema = "0.66"
+jsonschema = "0.67"
 
 [features]
 validation = []  # Enable OpenAPI schema validation with automatic lazy loading
