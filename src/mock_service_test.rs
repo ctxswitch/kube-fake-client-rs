@@ -3101,6 +3101,144 @@ mod tests {
         assert_eq!(fetched.metadata.name.as_deref(), Some("ssa-pod"));
     }
 
+    /// Applying a value equal to the one another manager owns must not conflict.
+    #[tokio::test]
+    async fn ssa_same_value_as_other_manager_does_not_conflict() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let cms: kube::Api<ConfigMap> = kube::Api::namespaced(client, "default");
+
+        let mut cm = ConfigMap::default();
+        cm.metadata.name = Some("ssa-same-value".to_string());
+        cms.create(&PostParams::default(), &cm).await.unwrap();
+
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "ssa-same-value" },
+            "data": { "x": "1" }
+        });
+
+        cms.patch(
+            "ssa-same-value",
+            &PatchParams::apply("a"),
+            &Patch::Apply(&body),
+        )
+        .await
+        .expect("apply a");
+        cms.patch(
+            "ssa-same-value",
+            &PatchParams::apply("b"),
+            &Patch::Apply(&body),
+        )
+        .await
+        .expect("apply b with an unchanged value should not conflict");
+
+        let fetched = cms.get("ssa-same-value").await.unwrap();
+        let entries = fetched.metadata.managed_fields.unwrap_or_default();
+        for manager in ["a", "b"] {
+            let entry = entries
+                .iter()
+                .find(|e| e.manager.as_deref() == Some(manager))
+                .unwrap_or_else(|| panic!("{manager} should have a managedFields entry"));
+            let fields = &entry.fields_v1.as_ref().expect("fieldsV1 should be set").0;
+            assert!(
+                fields["f:data"]["f:x"].is_object(),
+                "{manager} should own data.x: {fields}"
+            );
+        }
+    }
+
+    /// A main-resource apply with a stale status, on a kind with a status
+    /// subresource, does not conflict with the status another manager applied.
+    #[tokio::test]
+    async fn ssa_main_apply_ignores_status_owned_by_other_manager() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, "default");
+
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("ssa-stale-status".to_string());
+        pods.create(&PostParams::default(), &pod).await.unwrap();
+
+        pods.patch_status(
+            "ssa-stale-status",
+            &PatchParams::apply("status-mgr"),
+            &Patch::Apply(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "ssa-stale-status" },
+                "status": { "phase": "Running" }
+            })),
+        )
+        .await
+        .expect("status apply");
+
+        let applied = pods
+            .patch(
+                "ssa-stale-status",
+                &PatchParams::apply("main-mgr"),
+                &Patch::Apply(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": "ssa-stale-status", "labels": { "app": "web" } },
+                    "status": { "phase": "Failed" }
+                })),
+            )
+            .await
+            .expect("a stale status in a main apply should not conflict");
+
+        assert_eq!(
+            applied.status.and_then(|s| s.phase).as_deref(),
+            Some("Running"),
+            "the stored status should be kept"
+        );
+    }
+
+    /// A status apply with a changed spec, on a kind with a status subresource,
+    /// does not conflict with the spec another manager owns.
+    #[tokio::test]
+    async fn ssa_status_apply_ignores_spec_owned_by_other_manager() {
+        let client = ClientBuilder::new().build().await.unwrap();
+        let pods: kube::Api<Pod> = kube::Api::namespaced(client, "default");
+
+        pods.patch(
+            "ssa-status-spec",
+            &PatchParams::apply("spec-mgr"),
+            &Patch::Apply(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "ssa-status-spec" },
+                "spec": { "containers": [{ "name": "nginx", "image": "nginx:1" }] }
+            })),
+        )
+        .await
+        .expect("spec apply");
+
+        let applied = pods
+            .patch_status(
+                "ssa-status-spec",
+                &PatchParams::apply("status-mgr"),
+                &Patch::Apply(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": "ssa-status-spec" },
+                    "spec": { "containers": [{ "name": "nginx", "image": "nginx:2" }] },
+                    "status": { "phase": "Running" }
+                })),
+            )
+            .await
+            .expect("a changed spec in a status apply should not conflict");
+
+        assert_eq!(
+            applied.spec.unwrap().containers[0].image.as_deref(),
+            Some("nginx:1"),
+            "the stored spec should be kept"
+        );
+        assert_eq!(
+            applied.status.and_then(|s| s.phase).as_deref(),
+            Some("Running")
+        );
+    }
+
     /// SSA patch updates an existing resource (normal patch behavior preserved).
     #[tokio::test]
     async fn ssa_patch_updates_existing_resource() {

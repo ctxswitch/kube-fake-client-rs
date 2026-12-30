@@ -7,7 +7,7 @@ use crate::error::Error;
 use crate::field_selectors::extract_preregistered_field_value;
 use crate::interceptor;
 use crate::label_selector;
-use crate::managed_fields::apply_field_ownership;
+use crate::managed_fields::{apply_field_ownership, scope_apply_patch};
 use crate::scale;
 use crate::tracker::{DeletePropagation, GVK, GVR};
 use crate::watch::{self, WatchQuery, WatchStreamConfig};
@@ -434,6 +434,14 @@ impl MockService {
                     .and_then(|m| m.get("managedFields"))
                     .cloned();
 
+                // Keep the stored object before the merge so the apply can see
+                // which fields it changes.
+                let live = if patch_type == PatchType::ApplyPatch {
+                    existing.clone()
+                } else {
+                    Value::Null
+                };
+
                 Self::apply_patch(&mut existing, patch, patch_type).map_err(|e| {
                     match e.downcast::<json_patch::PatchError>() {
                         Ok(pe) => Error::PatchError(*pe),
@@ -456,11 +464,17 @@ impl MockService {
                         }
                     }
 
+                    let has_status = self.client.tracker().has_status_subresource(
+                        &extract_gvk(&existing).map_err(|e| Error::Internal(e.to_string()))?,
+                    );
+                    let scoped_patch = scope_apply_patch(patch, is_status, has_status);
+
                     let subresource = if is_status { "status" } else { "" };
                     let field_manager = params.field_manager.as_deref().unwrap_or("");
                     apply_field_ownership(
                         &mut existing,
-                        patch,
+                        &live,
+                        &scoped_patch,
                         field_manager,
                         params.force,
                         api_version,
@@ -496,11 +510,17 @@ impl MockService {
                     metadata.insert("namespace".to_string(), serde_json::json!(namespace));
                 }
 
+                let has_status = self.client.tracker().has_status_subresource(
+                    &extract_gvk(&obj).map_err(|e| Error::Internal(e.to_string()))?,
+                );
+                let scoped_patch = scope_apply_patch(patch, is_status, has_status);
+
                 let subresource = if is_status { "status" } else { "" };
                 let field_manager = params.field_manager.as_deref().unwrap_or("");
                 apply_field_ownership(
                     &mut obj,
-                    patch,
+                    &Value::Null,
+                    &scoped_patch,
                     field_manager,
                     params.force,
                     api_version,

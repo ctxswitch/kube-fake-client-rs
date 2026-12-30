@@ -10,8 +10,14 @@ use crate::fields_v1::{build_fields_v1, fields_overlap, subtract_fields};
 /// Updates `obj`'s `metadata.managedFields` to reflect ownership of fields
 /// declared in `patch` by `field_manager`. Detects conflicts with other
 /// managers and optionally forces ownership transfer when `force` is true.
+///
+/// `live` is the object as stored before the apply (`Value::Null` if it did
+/// not exist). As in kube-apiserver, only fields whose value the apply changes
+/// count for conflicts and ownership transfer; re-applying another manager's
+/// value is not a conflict and leaves both managers as owners.
 pub(crate) fn apply_field_ownership(
     obj: &mut Value,
+    live: &Value,
     patch: &Value,
     field_manager: &str,
     force: bool,
@@ -19,6 +25,7 @@ pub(crate) fn apply_field_ownership(
     subresource: &str,
 ) -> Result<(), Error> {
     let patch_trie = build_fields_v1(patch);
+    let changed_trie = build_fields_v1(&changed_fields(patch, live));
 
     let existing_entries = read_managed_fields(obj);
 
@@ -36,9 +43,8 @@ pub(crate) fn apply_field_ownership(
             continue;
         }
 
-        // Entries for a different subresource manage an independent field set
-        // and cannot conflict with this apply.
-        if entry_subresource != subresource {
+        // A manager never conflicts with its own entries for other subresources.
+        if entry_manager == field_manager {
             updated_entries.push(entry.clone());
             continue;
         }
@@ -46,14 +52,14 @@ pub(crate) fn apply_field_ownership(
         let empty = Value::Object(Map::new());
         let entry_fields = entry.get("fieldsV1").unwrap_or(&empty);
 
-        if fields_overlap(entry_fields, &patch_trie) {
+        if fields_overlap(entry_fields, &changed_trie) {
             if !force {
                 return Err(Error::Conflict(format!(
                     "Apply failed with 1 conflict: conflict with \"{entry_manager}\" using {api_version}"
                 )));
             }
 
-            let subtracted = subtract_fields(entry_fields, &patch_trie);
+            let subtracted = subtract_fields(entry_fields, &changed_trie);
             let is_empty = subtracted.as_object().is_some_and(Map::is_empty);
 
             if is_empty {
@@ -92,6 +98,58 @@ pub(crate) fn apply_field_ownership(
     obj["metadata"]["managedFields"] = Value::Array(updated_entries);
 
     Ok(())
+}
+
+/// Returns the part of an apply `patch` that the target stores, so that fields
+/// the server discards take no part in conflicts or ownership. A status apply
+/// keeps only `status`. A main-resource apply drops `status` when the kind has a
+/// status subresource, as the tracker copies the stored status over it.
+pub(crate) fn scope_apply_patch(
+    patch: &Value,
+    is_status: bool,
+    has_status_subresource: bool,
+) -> Value {
+    let Some(obj) = patch.as_object() else {
+        return patch.clone();
+    };
+    let mut scoped = obj.clone();
+    if is_status {
+        scoped.retain(|key, _| key == "status");
+    } else if has_status_subresource {
+        scoped.remove("status");
+    }
+    Value::Object(scoped)
+}
+
+/// Returns the part of `patch` whose values differ from `live`: leaves that are
+/// new or changed, and whole subtrees that `live` does not have as objects.
+fn changed_fields(patch: &Value, live: &Value) -> Value {
+    match patch.as_object() {
+        Some(obj) => Value::Object(changed_map(obj, live)),
+        None => Value::Object(Map::new()),
+    }
+}
+
+fn changed_map(patch: &Map<String, Value>, live: &Value) -> Map<String, Value> {
+    let mut changed = Map::new();
+    for (key, patch_value) in patch {
+        let live_value = live.get(key);
+        match (patch_value, live_value) {
+            (Value::Object(patch_child), Some(live_child @ Value::Object(_))) => {
+                let sub = changed_map(patch_child, live_child);
+                if !sub.is_empty() {
+                    changed.insert(key.clone(), Value::Object(sub));
+                }
+            }
+            _ => {
+                // A missing key reads as null, so merging null onto it changes nothing.
+                if live_value.unwrap_or(&Value::Null) != patch_value {
+                    changed.insert(key.clone(), patch_value.clone());
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Returns whether an update's `entries` ask to clear the stored ones, which
